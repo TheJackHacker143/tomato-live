@@ -1,2 +1,145 @@
-# tomato-live
-Real-time food delivery dispatch with MongoDB transactions, a durable offer queue, live rider tracking and a React dashboard that demonstrates concurrent accepts.
+# Tomato Live · MERN
+
+Food delivery dispatch and tracking for the India AI Open backend brief. A customer places an order, the mock provider confirms payment, a restaurant marks the food ready and an asynchronous worker offers the pickup to a nearby rider. Customers see the rider move and receive a changing ETA.
+
+For the system design, read [ARCHITECTURE.md](ARCHITECTURE.md). For the measured runs, open [TEST-RESULTS.md](TEST-RESULTS.md).
+
+## Run it locally
+
+Install Node.js 24 with npm. Node 22.14+ also meets the project's version requirement. Clone this repository, open the folder containing `package.json` in VS Code and run these commands in the terminal.
+
+```sh
+npm ci
+npm run setup
+npm run dev
+```
+
+Open [the dashboard](http://localhost:3000/) and click **Run simulation**. Two synthetic orders share one ride in Bhubaneswar. Four HTTP requests compete for one offer. Expand the API activity rows to inspect the results or export the run as JSON. Try both support questions before and after delivery. GPS movement is simulated and accelerated. The API, worker, payment validation and Socket.IO connection are real.
+
+- [Swagger UI](http://localhost:3000/docs) · [OpenAPI JSON](http://localhost:3000/openapi.json) · [Health](http://localhost:3000/health)
+- The setup command creates `.env` with random local secrets once. Keep that file private.
+- The first local start downloads a MongoDB 7 binary. Allow time and internet access for the download. A local single-node replica set starts on port 27027 and stores data in `data/`. Stop with Ctrl+C. A restart preserves orders.
+- `npm run dev` builds React with Vite, then runs Express on the same port. Restart it after edits. `npm start` alone uses the previous frontend build.
+- If a MongoDB download fails, use an Atlas replica set for the app by setting `MONGODB_URI` in `.env`. Tests and isolated benchmarks launch their own temporary database. For an already installed compatible MongoDB binary, set the shell environment variable `MONGOMS_SYSTEM_BINARY` to its absolute path. They never target the app database.
+- An ordinary standalone MongoDB instance lacks the transactions used here. Use the built-in local mode or a replica set. The project uses the official MongoDB driver directly.
+
+## Run the checks
+
+With the app running, open a second terminal in the same folder.
+
+```sh
+npm run check
+```
+
+This sends real API requests including a forged signature, replay, parallel accept attempts, SSE, support and delivery. It creates synthetic records. Use an isolated test deployment if setting `BASE_URL`.
+
+These commands run independently, each in its own disposable MongoDB database.
+
+| Command | Evidence |
+| --- | --- |
+| `npm test` | HTTP integration suite with parallel workers, auth, payments, stale GPS, SSE and the Socket.IO demo |
+| `npm run timeout` | Wait 31 real seconds, reject the old offer and let a second rider accept |
+| `node scripts/benchmark.js` | 200 orders and 100 moving riders |
+| `npm run benchmark` | 300 orders, 100 moving riders and two concurrent accepts per offer |
+| `npm run benchmark -- --seconds=120` | Spread those 300 orders over a two-minute window |
+
+`npm run simulate` runs the 200-order simulator **against the running app**. It needs a clean test area, `ENABLE_EVAL=true` and a matching `WEBHOOK_SECRET`. It creates orders and may encounter active riders from previous runs. For repeatable experiments prefer the isolated commands.
+
+## Test logins and API contract
+
+All test identities are synthetic. Set `ENABLE_EVAL=true` for the challenge. The dashboard uses its own pool to keep its riders separate from evaluation traffic. To create your own test identities, use Swagger's **Try it out** on `POST /api/eval/actors`.
+
+```json
+{
+  "riders": 2,
+  "restaurants": 1,
+  "customers": 1,
+  "near": { "lat": 20.2961, "lng": 85.8245 },
+  "rider_capacity": 2
+}
+```
+
+The response contains `riders` with `id`, `token` and `capacity`, plus `restaurants` and `customers` with `id` and `token`. Tokens last 24 hours. Paste the selected token in Swagger's **Authorize** dialog, or send `Authorization: Bearer <token>`. Reauthorize when changing roles. To generate an admin JWT, run `npm run admin` in a trusted terminal with the same private JWT secret as the server. Admin tokens are never minted by the actor endpoint.
+
+| Method and path | Role and use |
+| --- | --- |
+| `POST /api/orders` | Customer. Send a fresh `Idempotency-Key` header. See the example below. |
+| `POST /api/payments/webhook` | Signed test provider. Confirm a matching order amount once. |
+| `POST /api/orders/:id/status` | Restaurant sends `{"status":"ACCEPTED"}` then `READY`. Assigned rider sends `PICKED_UP` then `DELIVERED`. |
+| `POST /api/riders/:id/location` | That rider sends `{"lat":20.2961,"lng":85.8245}` every five seconds. |
+| `GET /api/riders/:id/offers` | That rider receives `{"offers":[{"offer_id":"...","order_id":"..."}]}`. |
+| `POST /api/riders/:id/offers/:offerId/accept` | That rider, no body required. Expires after 30 seconds. |
+| `GET /api/orders/:id` | Owner, matching restaurant, assigned rider or admin. Includes `id`, `status`, `total` and tracking. |
+| `GET /api/orders/:id/track` | Owner or admin. SSE with authenticated streaming fetch. |
+| `POST /api/support/ask` | Owner or admin submits `order_id` and `question`. |
+| `GET /api/orders/:id/timeline` | Participant or admin. Versioned order history. |
+| `GET /api/riders/:id/route` | That rider sees pickup, stop order and estimated distance saved. |
+| `GET /api/ops/dispatch` and `GET /api/ops/delays` | Admin. Current capacity and queue audit, or up to 500 active orders with delay reasons. |
+
+Example of a new order. Amounts use integer paise. The client may supply a matching total and items, or just one of them. An omitted delivery location defaults to the customer's seeded coordinates.
+
+```json
+{
+  "restaurant_id": "replace-with-restaurant-id",
+  "items": [{"name":"Veg thali","quantity":1,"unit_price":12500}],
+  "total": 12500,
+  "delivery_location": {"lat":20.3081,"lng":85.8365}
+}
+```
+
+A new order returns `201`. An identical customer/key retry returns the same order with `200`. A changed body under the same key returns `409`. All API errors use `{"error":{"code":"...","message":"..."}}`.
+
+A successful webhook keeps the order `PLACED` and sets `paid=true`. Only then can the restaurant accept. Send `{"id":"evt_1","type":"payment.succeeded","data":{"order_id":"...","amount":12500}}` with `X-Signature: t=<unix seconds>,v1=<hex>`. Compute HMAC-SHA256 over the ASCII timestamp, a dot and the **exact raw body**. See `webhook()` in [scripts/client.js](scripts/client.js). Duplicate payments return `409`. Bad signatures or timestamps outside five minutes return `401`. The demo provider is restricted to orders in a private demo pool.
+
+The customer, matching restaurant or admin can set `CANCELLED` before pickup. The order service releases the reservation or active slot in the cancellation transaction. Refunds are outside this mock.
+
+### Live tracking
+
+Use `fetch` with the Bearer header for SSE. Each `tracking` frame is a JSON snapshot. Rapid intermediate changes can also appear as `status` frames. Native browser EventSource cannot set this header. Terminal orders receive a final snapshot and close. A new subscription returns the current snapshot. Use the timeline for full history.
+
+React uses a second transport. Both transports use the same ownership check and ETA function.
+
+```js
+import { io } from 'socket.io-client'
+const socket = io({ auth: { token: customer.token, orderId: order.id } })
+socket.on('tracking', data => console.log(data.status, data.location, data.eta_seconds))
+socket.on('status', event => console.log(event.status))
+socket.on('tracking_error', message => console.error(message))
+socket.on('complete', () => socket.disconnect())
+```
+
+## Feature status
+
+| Area | Implemented and tested locally |
+| --- | --- |
+| M1–M2 | Four JWT roles, input validation, consistent errors, legal transitions and idempotent creation |
+| M3–M4 | Indexed MongoDB geospatial search, 60-second freshness, persistent queue, timed offers and transactional capacity |
+| M5–M6 | SSE, Socket.IO, ETA, signed raw-body webhook, replay and amount protection |
+| M7 | Local Naive Bayes intent model with three actual function calls, verified order data and rule-based delay categories. No hosted LLM or API key. |
+| G1–G2 | Race integration tests and a moving-rider simulator |
+| Extras | Paired delivery routes, busy-restaurant priority within a worker scan, API limits on actor creation and support |
+| Hosting | One Node process with MongoDB. Public deployment needs a connected host and replica set. |
+
+## Hosting checklist
+
+1. Use a new public GitHub repository that satisfies your event dates. Push your reviewed source with real commit history. Check `git status` before pushing. Never add `.env`, local data or tokens.
+2. Create a dedicated MongoDB Atlas database user scoped to the project database. Allow the web service's outbound addresses. Use a replica set URI with the database name, for example `mongodb+srv://<user>:<password>@<cluster>/tomato?retryWrites=true&w=majority`. Save credentials only in the hosting environment.
+3. Deploy the repository as a persistent Node web service with the included Dockerfile, or select Node 24 and use `npm ci --include=dev && npm run build` for build and `npm start` for start. Express serves React, API, live connections and the worker together. Set the health path to `/health`. Keep one running instance for the evaluation. Use hosting that supports long HTTP streams and Socket.IO and remains awake through the required evaluation period.
+4. Set the environment values below. If testing a public host, configure the same webhook secret in your **private** verification environment and set `BASE_URL` to the public HTTPS origin. Run `npm run check` against that host. Open the live URL and `/docs` signed out and confirm the full demo passes.
+5. Verify the public repository and live URL match before submission. Keep the test environment separate from real customers. Disable evaluation hooks and rotate secrets when evaluation ends.
+
+| Variable | Value |
+| --- | --- |
+| `NODE_ENV` | `production` on a host |
+| `PORT` | Use the port provided by the host. Local default 3000. |
+| `MONGODB_URI` | Private URI for an Atlas or other replica set. Required in production. |
+| `JWT_SECRET` | Random signing key of at least 32 characters. Never put it in React. |
+| `WEBHOOK_SECRET` | Use the exact test value from the challenge brief on the evaluation host. Use a different secret for private development. |
+| `ENABLE_EVAL` | `true` for synthetic challenge testing and demo, disabled otherwise |
+| `DISPATCH_RADIUS_KM` | Optional. Default 5 km. |
+
+## AI usage log
+
+On 23 December 2026, OpenAI Codex assisted with the architecture, MERN rewrite, React demo, implementation, tests, measurements, documentation and Hinglish walkthrough. The illustration, API examples and client scripts were adapted from the earlier Tomato Live prototype. The local suite used a real MongoDB replica set and synthetic data.
+
+On 24 December 2026, Codex prepared the public source tree and checked that the environment file, test database and local credentials were excluded.
