@@ -1,5 +1,7 @@
 node_modules
 data
+private-db
+*.tgz
 .env
 .env.*
 client/dist

@@ -1,8 +1,18 @@
 # Tomato Live · MERN
 
+[**Run the live demo**](https://tomato-live-jg26.onrender.com/) · [Swagger UI](https://tomato-live-jg26.onrender.com/docs/) · [OpenAPI JSON](https://tomato-live-jg26.onrender.com/openapi.json) · [Health](https://tomato-live-jg26.onrender.com/health) · [CI](https://github.com/TheJackHacker143/tomato-live/actions)
+
 Food delivery dispatch and tracking for the India AI Open backend brief. A customer places an order, the mock provider confirms payment, a restaurant marks the food ready and an asynchronous worker offers the pickup to a nearby rider. Customers see the rider move and receive a changing ETA.
 
-For the system design, read [ARCHITECTURE.md](ARCHITECTURE.md). For the measured runs, open [TEST-RESULTS.md](TEST-RESULTS.md).
+## Try a race in your browser
+
+1. Open the demo and click **Run simulation**. No sign-in is needed. After 15 idle minutes the free host can take about a minute to wake up.
+2. Expand the four accept requests in **API activity**. One should return `200` and three should return `409`. The rider takes a second compatible order on the same route.
+3. Click **Where is my order?** during the ride, then ask again after delivery. Compare the answer with the status in the order history. **Export JSON** saves the run for inspection.
+
+The public sandbox uses synthetic records and accelerated GPS. Its MongoDB replica set runs on the same free instance. **A spin-down, restart or redeploy resets the data.** Create fresh actors for a new session. Use a separate persistent replica set for data that must survive a restart.
+
+Read [the design and race conditions](ARCHITECTURE.md) or [the results by environment](TEST-RESULTS.md). The public host delivered 8/8 orders in a three-rider check. The separate 300-order benchmark ran on 100 simulated riders locally and in CI.
 
 ## Run it locally
 
@@ -110,7 +120,7 @@ socket.on('complete', () => socket.disconnect())
 
 ## Feature status
 
-| Area | Implemented and tested locally |
+| Area | Implementation |
 | --- | --- |
 | M1–M2 | Four JWT roles, input validation, consistent errors, legal transitions and idempotent creation |
 | M3–M4 | Indexed MongoDB geospatial search, 60-second freshness, persistent queue, timed offers and transactional capacity |
@@ -118,11 +128,42 @@ socket.on('complete', () => socket.disconnect())
 | M7 | Local Naive Bayes intent model with three actual function calls, verified order data and rule-based delay categories. No hosted LLM or API key. |
 | G1–G2 | Race integration tests and a moving-rider simulator |
 | Extras | Paired delivery routes, busy-restaurant priority within a worker scan, API limits on actor creation and support |
-| Hosting | One Node process with MongoDB. Public deployment needs a connected host and replica set. |
+| Hosting | Public Render Free demo with Node.js 24, Express 5, React 19 and MongoDB 7.0.24. The Dockerfile supports a separate persistent replica set. |
 
-## Hosting checklist
+## Deployment
 
-1. Use a new public GitHub repository that satisfies your event dates. Push your reviewed source with real commit history. Check `git status` before pushing. Never add `.env`, local data or tokens.
+The [evaluation instance](https://tomato-live-jg26.onrender.com/) runs the [tested application revision](https://github.com/TheJackHacker143/tomato-live/commit/dfe4ed08d9821a55189bf9d323d574872bfd0fb0) on a single Render Free web service in Singapore. Auto-deploy is off. Deploy a reviewed revision manually after changing application code.
+
+<details>
+<summary>How to reproduce the disposable evaluation host</summary>
+
+Use Node 24 on Debian 12 x86-64. Set `NODE_ENV=evaluation`, `ENABLE_EVAL=true`, `MONGOMS_VERSION=7.0.24` and `MONGOMS_RUNTIME_DOWNLOAD=false`. Set the two signing secrets privately as described below. Leave `MONGODB_URI` unset. This mode uses the same real single-node MongoDB launcher as local development. The build verifies the official MongoDB archive once so waking the server requires no download.
+
+```sh
+set -eu
+npm ci --include=dev --no-audit --no-fund
+NODE_ENV=production npm run build
+mkdir -p private-db
+curl -fsSL --retry 3 https://fastdl.mongodb.org/linux/mongodb-linux-x86_64-debian12-7.0.24.tgz -o mongo.tgz
+echo 'b798422c3c22b7fe9b2a8d1a8cc99a7c88fc88479ef8891da935a010f20cec18  mongo.tgz' | sha256sum -c -
+tar xzf mongo.tgz -C private-db --strip-components=2 mongodb-linux-x86_64-debian12-7.0.24/bin/mongod
+rm mongo.tgz
+printf '%s\n' '#!/bin/sh' 'exec "$PWD/private-db/mongod" "$@" --wiredTigerCacheSizeGB 0.25' > private-db/run-mongo
+chmod +x private-db/run-mongo
+private-db/run-mongo --version
+```
+
+Start from the project root. Only the HTTP port is public.
+
+```sh
+MONGOMS_SYSTEM_BINARY="$PWD/private-db/run-mongo" node --max-old-space-size=160 server/index.js
+```
+
+</details>
+
+### Hosting with persistent storage
+
+1. Use a separate database and keep the evaluation environment isolated. Never commit `.env`, local data or tokens.
 2. Create a dedicated MongoDB Atlas database user scoped to the project database. Allow the web service's outbound addresses. Use a replica set URI with the database name, for example `mongodb+srv://<user>:<password>@<cluster>/tomato?retryWrites=true&w=majority`. Save credentials only in the hosting environment.
 3. Deploy the repository as a persistent Node web service with the included Dockerfile, or select Node 24 and use `npm ci --include=dev && npm run build` for build and `npm start` for start. Express serves React, API, live connections and the worker together. Set the health path to `/health`. Keep one running instance for the evaluation. Use hosting that supports long HTTP streams and Socket.IO and remains awake through the required evaluation period.
 4. Set the environment values below. If testing a public host, configure the same webhook secret in your **private** verification environment and set `BASE_URL` to the public HTTPS origin. Run `npm run check` against that host. Open the live URL and `/docs` signed out and confirm the full demo passes.
@@ -130,7 +171,7 @@ socket.on('complete', () => socket.disconnect())
 
 | Variable | Value |
 | --- | --- |
-| `NODE_ENV` | `production` on a host |
+| `NODE_ENV` | `production` with a persistent replica set, `evaluation` for the disposable demo |
 | `PORT` | Use the port provided by the host. Local default 3000. |
 | `MONGODB_URI` | Private URI for an Atlas or other replica set. Required in production. |
 | `JWT_SECRET` | Random signing key of at least 32 characters. Never put it in React. |
@@ -143,3 +184,5 @@ socket.on('complete', () => socket.disconnect())
 On 23 December 2026, OpenAI Codex assisted with the architecture, MERN rewrite, React demo, implementation, tests, measurements, documentation and Hinglish walkthrough. The illustration, API examples and client scripts were adapted from the earlier Tomato Live prototype. The local suite used a real MongoDB replica set and synthetic data.
 
 On 24 December 2026, Codex prepared the public source tree and checked that the environment file, test database and local credentials were excluded.
+
+On 25 December 2026, Codex configured the free evaluation host, exercised the live API and browser flow with synthetic orders, tested timeout and offline behavior, and documented the results and storage limitations.

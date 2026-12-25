@@ -2,6 +2,8 @@
 
 React, the REST API, the dispatch worker and the tracking gateway ship as one Node service. MongoDB stores the queue and the business records. No separate broker or second database is required.
 
+**Deployment boundary.** The [public sandbox](https://tomato-live-jg26.onrender.com/) uses a real MongoDB 7 replica set with one voting member on the same free host as Node. Transactions protect each reservation and assignment. They cannot recover a lost filesystem. The sandbox loses its records and pending jobs when the free instance spins down, restarts or is replaced. In production the server requires a separate `MONGODB_URI` so queue recovery can survive an application restart.
+
 ```mermaid
 flowchart TD
   UI["React dispatch lab"] --> API["Express API"]
