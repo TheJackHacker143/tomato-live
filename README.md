@@ -12,7 +12,7 @@ Food delivery dispatch and tracking for the India AI Open backend brief. A custo
 
 The public sandbox uses synthetic records and accelerated GPS. Its MongoDB replica set runs on the same free instance. **A spin-down, restart or redeploy resets the data.** Create fresh actors for a new session. Use a separate persistent replica set for data that must survive a restart.
 
-Read [the design and race conditions](ARCHITECTURE.md) or [the results by environment](TEST-RESULTS.md). The public host delivered 8/8 orders in a three-rider check. The separate 300-order benchmark ran on 100 simulated riders locally and in CI.
+Read [the design and race conditions](ARCHITECTURE.md) or [the results by environment](TEST-RESULTS.md). The public host delivered 12/12 orders in a five-rider check. The separate 300-order benchmark runs on 100 simulated riders locally and in CI.
 
 ## Run it locally
 
@@ -41,13 +41,13 @@ With the app running, open a second terminal in the same folder.
 npm run check
 ```
 
-This sends real API requests including a forged signature, replay, parallel accept attempts, SSE, support and delivery. It creates synthetic records. Use an isolated test deployment if setting `BASE_URL`.
+This creates synthetic actors and tests payment signatures, replay, parallel accepts, SSE, both support questions, falling ETA and the seven-event order history. It picks new pickup coordinates on each run to avoid a tie with a rider from a previous check. Only the initial health request allows 90 seconds for a sleeping host. This does not change the host's startup time or any external tester's timeout.
 
 These commands run independently, each in its own disposable MongoDB database.
 
 | Command | Evidence |
 | --- | --- |
-| `npm test` | HTTP integration suite with parallel workers, auth, payments, stale GPS, SSE and the Socket.IO demo |
+| `npm test` | 15 integration tests covering parallel workers, cancellation races, auth, payments, stale GPS, restart recovery, SSE and the Socket.IO demo |
 | `npm run timeout` | Wait 31 real seconds, reject the old offer and let a second rider accept |
 | `node scripts/benchmark.js` | 200 orders and 100 moving riders |
 | `npm run benchmark` | 300 orders, 100 moving riders and two concurrent accepts per offer |
@@ -132,7 +132,9 @@ socket.on('complete', () => socket.disconnect())
 
 ## Deployment
 
-The [evaluation instance](https://tomato-live-jg26.onrender.com/) runs the [tested application revision](https://github.com/TheJackHacker143/tomato-live/commit/dfe4ed08d9821a55189bf9d323d574872bfd0fb0) on a single Render Free web service in Singapore. Auto-deploy is off. Deploy a reviewed revision manually after changing application code.
+The [evaluation instance](https://tomato-live-jg26.onrender.com/) runs the [tested application revision](https://github.com/TheJackHacker143/tomato-live/commit/1dc4127cb4164c561f8d42cba52e2cea3de98b88) on a single Render Free web service in Singapore. Auto-deploy is off. Deploy a reviewed revision manually after changing application code.
+
+Check [health](https://tomato-live-jg26.onrender.com/health) before running the API suite. A successful response confirms a MongoDB ping. `evaluation: true` enables the actor endpoint. `storage: local` means the app launched MongoDB on the same host. `storage: external` means the server connected using `MONGODB_URI`. To verify persistence, create an order, restart the API with the same database and JWT secret, then read the original order and replay its original creation key.
 
 <details>
 <summary>How to reproduce the disposable evaluation host</summary>
@@ -186,3 +188,5 @@ On 23 December 2026, OpenAI Codex assisted with the architecture, MERN rewrite, 
 On 24 December 2026, Codex prepared the public source tree and checked that the environment file, test database and local credentials were excluded.
 
 On 25 December 2026, Codex configured the free evaluation host, exercised the live API and browser flow with synthetic orders, tested timeout and offline behavior, and documented the results and storage limitations.
+
+On 26 December 2026, Codex updated dispatch queries, JWT key handling, health reporting, the React demo and the API checks. Four new regression tests cover GPS range, offline acceptance, concurrent cancellation and restarting with the same database. During development, a query projection omitted two fields needed for reservation. Integration tests exposed the mistake and both fields were restored before deployment. The public workflow now runs both burst and paced benchmarks.

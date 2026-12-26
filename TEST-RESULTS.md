@@ -1,6 +1,42 @@
 # Tomato Live verification
 
-## Public service · 25 December 2026
+## 26 December 2026
+
+### Public Render service
+
+The [deployed application](https://tomato-live-jg26.onrender.com/) used [1dc4127](https://github.com/TheJackHacker143/tomato-live/commit/1dc4127cb4164c561f8d42cba52e2cea3de98b88). These tests used synthetic actors and the local MongoDB mode. Records can disappear when the host spins down, restarts or redeploys.
+
+| Check | Result |
+| --- | --- |
+| Public entry points | The dashboard, docs, OpenAPI and health returned 200. The OpenAPI document matched all 17 paths and the client asset names matched the build. Evaluation was enabled. |
+| HTTP contract | 24 requests plus an SSE stream. Same-key creation returned 201 then 200 with the same ID. Unpaid acceptance failed with 409. Modified, valid and replayed payments returned 401, 200 and 409. Two concurrent accepts returned one 200 and one 409. |
+| Tracking and support | The first SSE snapshot showed PICKED_UP and a 328-second ETA. The ETA fell at the destination. Both support questions, the three tool names, zero final ETA and seven history events passed assertions. |
+| React demo | 5/5 checks. One of four accepts won and two orders shared the ride. Both histories completed. Live events replaced an older support reply. Asking about a delay after delivery returned the closed order at version 7. |
+| Authorization and validation | Missing identity returned 401. A different customer and a non-admin attempting the operations audit received 403. Latitude 91 returned 400. |
+| Offer expiry | The closest rider received the offer. After a 31-second wait its acceptance returned 409. Another rider accepted a new offer and delivered the original order. |
+| Silent rider | After over 60 seconds without a ping from the closest rider, the farther rider with fresh GPS received and delivered a second order. |
+| Small public race | 12 orders with five moving riders in 24.569 seconds. All 12 delivered with unique assignments, 12 duplicate accepts rejected, peak load two and 15 GPS pings. Median offer observation took 2,133 ms and p95 took 5,578 ms. |
+
+### Repeatable tests with isolated databases
+
+[GitHub Actions run 51930014950](https://github.com/TheJackHacker143/tomato-live/actions/runs/51930014950) built the client and passed 15/15 integration tests. Each benchmark ran with 100 moving riders and five restaurants. Every row below finished with 300 deliveries, 300 unique assignments, 300 rejected duplicate accepts and peak load two.
+
+| Environment and arrival pattern | GPS pings | Total | Median | p95 | p99 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| GitHub Actions, burst | 300 | 7.302 s | 2,960 ms | 3,916 ms | 4,037 ms |
+| GitHub Actions, arrivals over 120 seconds | 2,400 | 119.754 s | 259 ms | 418 ms | 462 ms |
+| Development machine, burst | 1,100 | 56.868 s | 20,457 ms | 26,367 ms | 28,050 ms |
+| Development machine, arrivals over 120 seconds | 2,700 | 137.815 s | 19,370 ms | 36,889 ms | 38,013 ms |
+
+The timer starts before the READY request and stops when the simulator observes the offer. Network and inbox polling time count. The simulator and the database share the runner. The development machine was substantially slower, so check both correctness and latency on the intended host. The public HTTP test above used a smaller workload.
+
+The restart test keeps MongoDB running, closes the API, starts a fresh server, then checks the original order ID, replay rejection, queued work and delivery. It demonstrates recovery when the database survives. The public demo uses disposable storage.
+
+Run `npm test`, `npm run benchmark` and `npm run benchmark -- --seconds=120` to reproduce the isolated checks.
+
+## Earlier measurements
+
+### Public service · 25 December 2026
 
 Tested the [deployed application](https://tomato-live-jg26.onrender.com/) at [dfe4ed0](https://github.com/TheJackHacker143/tomato-live/commit/dfe4ed08d9821a55189bf9d323d574872bfd0fb0) over HTTPS with synthetic accounts. The free service uses a disposable single-member MongoDB replica set. These observations describe one test session.
 
@@ -16,11 +52,11 @@ Tested the [deployed application](https://tomato-live-jg26.onrender.com/) at [df
 
 To repeat the HTTP checks, set `BASE_URL` to the HTTPS origin and supply the matching test `WEBHOOK_SECRET` privately. Run on an isolated test area and use fresh actors. The 300-order tests below used different hardware.
 
-## GitHub Actions · 24 December 2026
+### GitHub Actions · 24 December 2026
 
-The [CI run for the deployed code](https://github.com/TheJackHacker143/tomato-live/actions/runs/51502799495) built the client and passed all 11 integration tests. The 100-rider burst produced 300 deliveries, 300 unique assignments, 300 rejected duplicate accepts and a peak load of two. This benchmark runs inside the CI runner.
+The [CI run for the earlier release](https://github.com/TheJackHacker143/tomato-live/actions/runs/51502799495) built the client and passed all 11 integration tests. The 100-rider burst produced 300 deliveries, 300 unique assignments, 300 rejected duplicate accepts and a peak load of two. This benchmark runs inside the CI runner.
 
-## Local verification · 23 December 2026
+### Local verification · 23 December 2026
 
 Measured using Node.js 24, Express 5 and a real single-node MongoDB 7.0.24 replica set on the local test machine. All traffic was synthetic. Re-run these checks on the target deployment before relying on them for judging.
 
