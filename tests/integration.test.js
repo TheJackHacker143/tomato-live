@@ -1,6 +1,7 @@
 import { after, before, beforeEach, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
+import { setTimeout as wait } from 'node:timers/promises'
 import { startLocalMongo } from '../server/database.js'
 import { startServer } from '../server/index.js'
 import { dispatchOnce } from '../server/dispatch.js'
@@ -190,6 +191,92 @@ test('A cancelled pending offer cannot be accepted or keep a slot', async () => 
   assert.equal((await api.accept(rider, offer, true)).code, 409)
   assert.deepEqual((await db.riders.findOne({ _id: rider.id })).slots, [])
   assert.equal((await api.send('/api/ops/dispatch', admin)).queued, 0)
+})
+
+test('An out-of-range rider gets no offer until a new ping brings them back', async () => {
+  const { customers: [me], restaurants: [shop], riders: [rider] } = await api.seed(1, 1, 1)
+  await api.ping(rider, { ...near, lat: near.lat + 0.1 })
+  const order = await ready(me, shop)
+  await Promise.all([dispatchOnce(db), dispatchOnce(db)])
+  assert.deepEqual(await api.inbox(rider), [])
+  const retry = await db.orders.findOne({ _id: order.id })
+  assert.ok(retry.nextAttempt instanceof Date)
+  assert.equal(retry.rider_id, null)
+  await api.ping(rider, near)
+  await db.orders.updateOne({ _id: order.id }, { $set: { nextAttempt: new Date(0) } })
+  await dispatchOnce(db)
+  const [offer] = await api.inbox(rider)
+  assert.equal(offer.order_id, order.id)
+  assert.deepEqual((await db.riders.findOne({ _id: rider.id })).slots, [order.id])
+})
+
+test('A rider going offline after an offer cannot take it or consume a second slot', async () => {
+  const { customers: [me], restaurants: [shop], riders: [rider] } = await api.seed(1, 1, 1, 1)
+  const order = await ready(me, shop)
+  await dispatchOnce(db)
+  const [offer] = await api.inbox(rider)
+  await db.riders.updateOne({ _id: rider.id }, { $set: { seenAt: new Date(Date.now() - 61000) } })
+  assert.deepEqual(await api.inbox(rider), [])
+  assert.equal((await api.accept(rider, offer, true)).code, 409)
+  await api.ping(rider, near)
+  assert.equal((await api.accept(rider, offer)).rider_id, rider.id)
+  assert.deepEqual((await db.riders.findOne({ _id: rider.id })).slots, [order.id])
+})
+
+test('Cancellation racing an acceptance leaves no reserved slot or dispatch job', async () => {
+  const { customers: [me], restaurants: [shop], riders: [rider] } = await api.seed(1, 1, 1, 1)
+  const order = await ready(me, shop)
+  await dispatchOnce(db)
+  const [offer] = await api.inbox(rider)
+  const [accept, cancel] = await Promise.all([
+    api.accept(rider, offer, true),
+    api.status(order, me, 'CANCELLED')
+  ])
+  // Either the accept wins first and is cancelled, or it arrives too late.
+  assert.ok([200, 409].includes(accept.code))
+  assert.equal(cancel.status, 'CANCELLED')
+  const final = await db.orders.findOne({ _id: order.id })
+  assert.equal(final.status, 'CANCELLED')
+  assert.equal(final.offer, undefined)
+  assert.equal(final.nextAttempt, undefined)
+  assert.deepEqual((await db.riders.findOne({ _id: rider.id })).slots, [])
+  assert.equal((await api.accept(rider, offer, true)).code, 409)
+})
+
+test('A restarted API resumes the queue and remembers payments and retries on the same database', async () => {
+  const { customers: [me], restaurants: [shop], riders: [rider] } = await api.seed(1, 1, 1, 1)
+  const key = randomUUID()
+  const order = await api.place(me, shop, key)
+  const payment = webhook(secret, order)
+  const path = '/api/payments/webhook'
+  await api.send(path, null, payment.body, payment)
+  await api.status(order, shop, 'ACCEPTED')
+  await api.status(order, shop, 'READY')
+  // The test replica stays up. Closing the server discards all application state.
+  await app.close()
+  app = await startServer({ port: 0 })
+  try {
+    const next = client(app.url, secret)
+    assert.equal((await next.send('/health')).storage, 'external')
+    assert.equal((await next.place(me, shop, key)).id, order.id)
+    const replay = await next.send(path, null, payment.body, { headers: payment.headers, raw: true })
+    assert.equal(replay.code, 409)
+    let offer
+    for (let i = 0; i < 40 && !offer; i++) {
+      await wait(100)
+      offer = (await next.inbox(rider))[0]
+    }
+    assert.equal(offer?.order_id, order.id)
+    await next.accept(rider, offer)
+    await next.status(order, rider, 'PICKED_UP')
+    await next.status(order, rider, 'DELIVERED')
+    assert.equal((await next.get(order, me)).status, 'DELIVERED')
+  } finally {
+    await app.close()
+    app = await startServer({ port: 0, worker: false })
+    db = app.db
+    api = client(app.url, secret)
+  }
 })
 
 test('Two simultaneous accepts create a route and delivery releases both slots', async () => {
