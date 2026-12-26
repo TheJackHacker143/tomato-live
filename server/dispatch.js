@@ -167,11 +167,6 @@ export function startWorker(db, radiusKm) {
 }
 
 export async function inbox(db, riderId) {
-  const rider = await db.riders.findOne(
-    { _id: riderId, seenAt: { $gt: new Date(Date.now() - OFFLINE_MS) } },
-    { projection: { _id: 1 } }
-  )
-  if (!rider) return { offers: [] }
   const orders = await db.orders
     .find({
       'offer.rider_id': riderId,
@@ -179,6 +174,13 @@ export async function inbox(db, riderId) {
     })
     .project({ 'offer.offer_id': 1 })
     .toArray()
+  // Most riders have an empty inbox. Only check GPS if there is an offer to show.
+  if (!orders.length) return { offers: [] }
+  const rider = await db.riders.findOne(
+    { _id: riderId, seenAt: { $gt: new Date(Date.now() - OFFLINE_MS) } },
+    { projection: { _id: 1 } }
+  )
+  if (!rider) return { offers: [] }
   return {
     offers: orders.map((order) => ({ order_id: order._id, offer_id: order.offer.offer_id }))
   }

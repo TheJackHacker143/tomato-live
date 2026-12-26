@@ -1,8 +1,16 @@
+import { createSecretKey } from 'node:crypto'
 import jwt from 'jsonwebtoken'
 import { check, ApiError } from './validation.js'
 
+// Reuse the parsed key for this process. Every request still verifies its own JWT.
+let key
+function signingKey() {
+  if (!key) key = createSecretKey(Buffer.from(process.env.JWT_SECRET, 'utf8'))
+  return key
+}
+
 export function issueToken(userId, role) {
-  return jwt.sign({ role }, process.env.JWT_SECRET, {
+  return jwt.sign({ role }, signingKey(), {
     algorithm: 'HS256',
     subject: userId,
     issuer: 'tomato',
@@ -12,7 +20,7 @@ export function issueToken(userId, role) {
 
 export function verifyToken(token) {
   try {
-    return jwt.verify(token, process.env.JWT_SECRET, {
+    return jwt.verify(token, signingKey(), {
       algorithms: ['HS256'],
       issuer: 'tomato'
     })
