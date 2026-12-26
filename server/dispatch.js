@@ -14,13 +14,16 @@ const hasSpace = { $lt: [{ $size: '$slots' }, '$capacity'] }
 function findNearest(db, order, excluded, radiusKm) {
   // MongoDB sorts $near results automatically. This lookup is only a shortlist.
   // A fresh, conditional write inside the transaction makes the final decision.
-  return db.riders.findOne({
-    pool: order.pool,
-    _id: { $nin: excluded },
-    seenAt: { $gt: new Date(Date.now() - OFFLINE_MS) },
-    $expr: hasSpace,
-    point: { $near: { $geometry: geoPoint(order.pickup), $maxDistance: radiusKm * 1000 } }
-  })
+  return db.riders.findOne(
+    {
+      pool: order.pool,
+      _id: { $nin: excluded },
+      seenAt: { $gt: new Date(Date.now() - OFFLINE_MS) },
+      $expr: hasSpace,
+      point: { $near: { $geometry: geoPoint(order.pickup), $maxDistance: radiusKm * 1000 } }
+    },
+    { projection: { _id: 1 } }
+  )
 }
 
 async function offerOrder(db, job, depth, radiusKm) {
@@ -32,18 +35,30 @@ async function offerOrder(db, job, depth, radiusKm) {
   }
   const excluded = skipped.map((item) => item.rider)
   const candidate = await findNearest(db, job, excluded, radiusKm)
+  const due = {
+    _id: job._id,
+    status: 'READY',
+    rider_id: null,
+    nextAttempt: job.nextAttempt
+  }
+  const retryMs = surge ? 750 : 1500
+
+  // No offer to release and no rider to reserve. Only this order needs a write.
+  // A cancellation or a competing worker changes the filter before we can retry.
+  if (!candidate && !job.offer) {
+    await db.orders.updateOne(
+      { ...due, offer: { $exists: false } },
+      { $set: { skipped, nextAttempt: new Date(Date.now() + retryMs) } }
+    )
+    return
+  }
 
   await transaction(db, async (session) => {
     // Another worker, a cancellation or an acceptance may have changed the order.
-    const order = await db.orders.findOne(
-      {
-        _id: job._id,
-        status: 'READY',
-        rider_id: null,
-        nextAttempt: job.nextAttempt
-      },
-      { session }
-    )
+    const order = await db.orders.findOne(due, {
+      session,
+      projection: { offer: 1, pickup: 1, pool: 1 }
+    })
     if (!order) return
 
     if (order.offer) {
@@ -93,7 +108,8 @@ async function offerOrder(db, job, depth, radiusKm) {
     } else {
       // No free rider? Keep the job in MongoDB and retry later.
       update.$unset = { offer: '' }
-      update.$set.nextAttempt = new Date(Date.now() + (surge ? 750 : 1500))
+      // If the chosen rider moved or lost the last slot, look for another on the next tick.
+      update.$set.nextAttempt = new Date(Date.now() + (candidate ? 150 : retryMs))
     }
     await db.orders.updateOne({ _id: order._id }, update, { session })
   })
@@ -102,6 +118,10 @@ async function offerOrder(db, job, depth, radiusKm) {
 export async function dispatchOnce(db, radiusKm = 5) {
   const jobs = await db.orders
     .find({ nextAttempt: { $lte: new Date() } })
+    .project({
+      restaurant_id: 1, pickup: 1, pool: 1, updated_at: 1,
+      skipped: 1, offer: 1, nextAttempt: 1
+    })
     .sort({ nextAttempt: 1 })
     .limit(60)
     .toArray()
@@ -147,16 +167,17 @@ export function startWorker(db, radiusKm) {
 }
 
 export async function inbox(db, riderId) {
-  const rider = await db.riders.findOne({
-    _id: riderId,
-    seenAt: { $gt: new Date(Date.now() - OFFLINE_MS) }
-  })
+  const rider = await db.riders.findOne(
+    { _id: riderId, seenAt: { $gt: new Date(Date.now() - OFFLINE_MS) } },
+    { projection: { _id: 1 } }
+  )
   if (!rider) return { offers: [] }
   const orders = await db.orders
     .find({
       'offer.rider_id': riderId,
       'offer.expires': { $gt: new Date() }
     })
+    .project({ 'offer.offer_id': 1 })
     .toArray()
   return {
     offers: orders.map((order) => ({ order_id: order._id, offer_id: order.offer.offer_id }))

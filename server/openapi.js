@@ -284,7 +284,11 @@ const endpoints = [
     'Checks configuration and database access.',
     null,
     null,
-    obj({ status: str, evaluation: { type: 'boolean' } })
+    obj({
+      status: str,
+      evaluation: { type: 'boolean' },
+      storage: { ...str, enum: ['local', 'external'] }
+    })
   ],
   [
     'POST',

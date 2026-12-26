@@ -19,8 +19,10 @@ export function createApp(db) {
   app.get(['/openapi.json', '/docs/openapi.json'], (req, res) => res.json(openapi))
   app.use('/docs', swagger.serve, swagger.setup(openapi))
   app.get('/health', async (req, res) => {
+    res.set('Cache-Control', 'no-store')
     await db.client.db().command({ ping: 1 })
-    res.json({ status: 'ok', evaluation })
+    const storage = process.env.MONGODB_URI ? 'external' : 'local'
+    res.json({ status: 'ok', evaluation, storage })
   })
 
   // Signature ko original bytes chahiye. Isliye webhook express.json() se pehle hai.

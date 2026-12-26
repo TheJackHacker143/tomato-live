@@ -50,7 +50,7 @@ export async function updateLocation(db, riderId, input) {
   const rider = await db.riders.findOneAndUpdate(
     { _id: riderId },
     { $set: { point: geoPoint(location) }, $currentDate: { seenAt: true }, $inc: { sequence: 1 } },
-    { returnDocument: 'after' }
+    { returnDocument: 'after', projection: { seenAt: 1, sequence: 1 } }
   )
   check(rider, 404, 'RIDER_NOT_FOUND', 'Unknown rider')
   return {

@@ -6,7 +6,10 @@ import { resolve } from 'node:path'
 // Atlas users can directly set MONGODB_URI and skip this helper.
 export async function startLocalMongo(temporary = false) {
   const { MongoMemoryReplSet } = await import('mongodb-memory-server-core')
-  const instance = { args: process.platform === 'win32' ? [] : ['--nounixsocket'] }
+  const instance = {
+    args: process.platform === 'win32' ? [] : ['--nounixsocket'],
+    launchTimeout: 30000
+  }
   if (!temporary) {
     instance.port = Number(process.env.LOCAL_MONGO_PORT || 27027)
     instance.dbPath = resolve('data')
@@ -40,12 +43,15 @@ export async function connect(uri) {
 
     // MongoDB uses this index for the nearest-rider search.
     await db.riders.createIndex({ pool: 1, point: '2dsphere' })
-    await db.orders.createIndex({ customer_id: 1, key: 1 }, { unique: true })
-    await db.orders.createIndex({ nextAttempt: 1 }, { sparse: true })
-    await db.orders.createIndex({ 'offer.rider_id': 1, 'offer.expires': 1 })
-    await db.orders.createIndex({ 'offer.offer_id': 1 }, { unique: true, sparse: true })
-    await db.orders.createIndex({ rider_id: 1, status: 1 })
-    await db.orders.createIndex({ batch_id: 1 }, { sparse: true })
+    // Submit all order indexes together to reduce round trips on a cold start.
+    await db.orders.createIndexes([
+      { key: { customer_id: 1, key: 1 }, unique: true },
+      { key: { nextAttempt: 1 }, sparse: true },
+      { key: { 'offer.rider_id': 1, 'offer.expires': 1 } },
+      { key: { 'offer.offer_id': 1 }, unique: true, sparse: true },
+      { key: { rider_id: 1, status: 1 } },
+      { key: { batch_id: 1 }, sparse: true }
+    ])
     await db.payments.createIndex({ order_id: 1 }, { unique: true })
     await db.limits.createIndex({ deleteAt: 1 }, { expireAfterSeconds: 0 })
     return db
