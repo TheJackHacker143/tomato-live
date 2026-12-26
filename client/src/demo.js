@@ -68,7 +68,7 @@ export async function runDemo(update, log, base = '') {
   const socket = io(base || undefined, { auth: { token: customer.token, orderId: b.id } })
   socket.on('tracking', (data) => {
     log({ method: 'LIVE', path: 'orders/:id/track', code: data.status, data })
-    const change = { connected: true, eta: data.eta_seconds }
+    const change = { connected: true, eta: data.eta_seconds, latest: data }
     if (data.location) change.step = Math.max(0, stepFor(data.location))
     if (data.status === 'DELIVERED') delivered = true
     update(change)

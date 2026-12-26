@@ -75,11 +75,21 @@ function App() {
   const [logs, setLogs] = useState([])
   const [error, setError] = useState('')
 
+  async function checkHealth() {
+    setHealth({ status: 'Checking API' })
+    try {
+      const response = await fetch('/health', { cache: 'no-store', signal: AbortSignal.timeout(90000) })
+      if (!response.ok) throw Error('API unavailable')
+      const result = await response.json()
+      if (result.status !== 'ok') throw Error('API is starting')
+      setHealth(result)
+    } catch {
+      setHealth({ status: 'API offline' })
+    }
+  }
+
   useEffect(() => {
-    fetch('/health')
-      .then((res) => res.json())
-      .then(setHealth)
-      .catch(() => setHealth({ status: 'API offline' }))
+    checkHealth()
   }, [])
 
   function log(entry) {
@@ -105,6 +115,9 @@ function App() {
   }
 
   let button = data.stage === 5 ? 'Run again' : 'Run simulation'
+  const retry = health.status === 'API offline'
+  if (retry) button = 'Retry connection'
+  if (health.status === 'Checking API') button = 'Connecting…'
   if (running) button = 'Running simulation'
   if (health.evaluation === false) button = 'Demo disabled'
 
@@ -117,7 +130,11 @@ function App() {
             <h1>Dispatch lab</h1>
             <p>Two orders share one ride. Four requests compete for the same offer.</p>
           </div>
-          <button className="go" onClick={start} disabled={running || !health.evaluation}>
+          <button
+            className="go"
+            onClick={retry ? checkHealth : start}
+            disabled={running || (!retry && !health.evaluation)}
+          >
             <svg viewBox="0 0 16 16" fill="white">
               <path d="M2 2Q2 0 4 1L15 7Q16.5 8 15 9L4 15Q2 16 2 14Z" />
             </svg>
@@ -135,7 +152,7 @@ function App() {
         </div>
         <div className="grid bottom">
           <Activity logs={logs} />
-          <Support key={data.support?.orderId} account={data.support} log={log} />
+          <Support key={data.support?.orderId} account={data.support} log={log} latest={data.latest} />
         </div>
         <footer>
           <span>Isolated test orders · Simulated GPS · Live backend responses</span>
