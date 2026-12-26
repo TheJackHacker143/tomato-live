@@ -15,4 +15,7 @@ jobs:
       - run: npm ci
       - run: npm run build
       - run: npm test
-      - run: npm run benchmark
+      - name: Race two accepts per order in a 300-order burst
+        run: npm run benchmark
+      - name: Spread 300 orders across two minutes with 100 moving riders
+        run: npm run benchmark -- --seconds=120
