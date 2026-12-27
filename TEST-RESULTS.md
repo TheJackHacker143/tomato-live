@@ -1,6 +1,20 @@
 # Tomato Live verification
 
-## Public recheck · 27 December 2026
+## Submission URL · 27 December 2026
+
+The [public dashboard](https://tomato-live-jg26.antiquecord8.chatgpt.site/), [Swagger UI](https://tomato-live-jg26.antiquecord8.chatgpt.site/docs) and [OpenAPI document](https://tomato-live-jg26.antiquecord8.chatgpt.site/openapi.json) returned HTTP 200 without sign-in. The document lists 17 paths. Both JavaScript and CSS matched the local React build byte for byte. [Health](https://tomato-live-jg26.antiquecord8.chatgpt.site/health) reported `evaluation: true` and `storage: local`.
+
+| Check | Observed result |
+| --- | --- |
+| Public API | All 24 requests in the [contract script](scripts/verify-contract.js) returned the expected status. A forged signature returned 401 and a replay returned 409. |
+| Live tracking | The SSE snapshot reported PICKED_UP with 327 seconds remaining. The final order, support answer and timeline agreed on DELIVERED. |
+| Browser simulation | All five checks passed. One of four competing accepts succeeded. Both orders were delivered. The support trace showed `get_order`, `get_tracking` and `classify_delay`. |
+
+### Automated tests on GitHub Actions
+
+The [27 December CI run](https://github.com/TheJackHacker143/tomato-live/actions/runs/52085939944) passed 15 of 15 tests. In the two-minute simulation, 100 riders sent 2,400 GPS updates and delivered 300 orders. All 300 assignments were unique, all 300 duplicate accepts returned conflicts and the maximum load was two orders per rider. The 95th percentile from the READY request to observing an offer was 383 ms. These numbers measure a CI runner. The live checks above used a smaller workload.
+
+## Direct Render recheck · 27 December 2026
 
 The same [application revision](https://github.com/TheJackHacker143/tomato-live/commit/1dc4127cb4164c561f8d42cba52e2cea3de98b88) was still live. The repository, dashboard, Swagger and OpenAPI returned HTTP 200 without login. The first health request took 20.66 seconds and reported `evaluation: true` and `storage: local`. This is one observed startup time. A free host may take longer.
 
@@ -10,7 +24,7 @@ The [contract script](scripts/verify-contract.js) passed again with 24 HTTP requ
 
 | Action | What to look for | Code to open |
 | --- | --- | --- |
-| Open the [demo](https://tomato-live-jg26.onrender.com/) and run the simulation | The API activity shows two creates, payment confirmation and restaurant updates. READY queues the work. | [Order transitions](server/orders.js) and [payment verification](server/payments.js) |
+| Open the [demo](https://tomato-live-jg26.antiquecord8.chatgpt.site/) and run the simulation | The API activity shows two creates, payment confirmation and restaurant updates. READY queues the work. | [Order transitions](server/orders.js) and [payment verification](server/payments.js) |
 | Expand the competing accept requests | For one offer, expect a single 200 and three 409 responses. The rider already has a reserved slot. | [Reservation and acceptance](server/dispatch.js) |
 | Watch the two deliveries and ask about Stop B | Compare the version in the answer with live events. A newer state replaces an older answer. | [Tracking](server/tracking.js), [support tools](server/support.js) and [React](client/src/Support.jsx) |
 | Run `npm run timeout` locally | The first rider misses the 30-second deadline. Another rider accepts the same order under a new offer ID. | [Wall-clock test](scripts/timeout.js) |

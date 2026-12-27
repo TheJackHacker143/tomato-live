@@ -2,13 +2,17 @@
 
 React, the REST API, the dispatch worker and the tracking gateway ship as one Node service. MongoDB stores the queue and the business records. No separate broker or second database is required.
 
-**Deployment boundary.** The [public sandbox](https://tomato-live-jg26.onrender.com/) uses a real MongoDB 7 replica set with one voting member on the same free host as Node. Transactions protect each reservation and assignment. They cannot recover a lost filesystem. The sandbox loses its records and pending jobs when the free instance spins down, restarts or is replaced. In production the server requires a separate `MONGODB_URI` so queue recovery can survive an application restart.
+**Public entry point.** The [submission URL](https://tomato-live-jg26.antiquecord8.chatgpt.site) serves the React build and OpenAPI document. A gateway forwards `/api/*`, `/health`, Socket.IO and Swagger assets to one fixed Render origin. It preserves the bearer token, idempotency key and raw signed webhook body. It streams SSE responses and never retries a write. The gateway stores no orders or rider locations.
+
+**Deployment boundary.** The [Render backend](https://tomato-live-jg26.onrender.com/) uses a real MongoDB 7 replica set with one voting member on the same free host as Node. Transactions protect each reservation and assignment. They cannot recover a lost filesystem. The sandbox loses its records and pending jobs when the free instance spins down, restarts or is replaced. In production the server requires a separate `MONGODB_URI` so queue recovery can survive an application restart.
 
 ```mermaid
 flowchart TD
-  UI["React dispatch lab"] --> API["Express API"]
-  Clients["Customers, restaurants and riders"] --> API
-  Pay["Mock payment provider"] --> Hook["Verify exact webhook bytes"]
+  UI["React dispatch lab"] --> Gateway["Public gateway"]
+  Clients["Customers, restaurants and riders"] --> Gateway
+  Pay["Mock payment provider"] --> Gateway
+  Gateway --> API["Express API"]
+  API --> Hook["Verify exact webhook bytes"]
   Hook --> DB[("MongoDB replica set")]
   API --> DB
   DB --> Queue["Due READY orders"]

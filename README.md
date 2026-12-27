@@ -1,6 +1,6 @@
 # Tomato Live · MERN
 
-[**Run the live demo**](https://tomato-live-jg26.onrender.com/) · [Swagger UI](https://tomato-live-jg26.onrender.com/docs/) · [OpenAPI JSON](https://tomato-live-jg26.onrender.com/openapi.json) · [Health](https://tomato-live-jg26.onrender.com/health) · [CI](https://github.com/TheJackHacker143/tomato-live/actions)
+[**Run the live demo**](https://tomato-live-jg26.antiquecord8.chatgpt.site/) · [Swagger UI](https://tomato-live-jg26.antiquecord8.chatgpt.site/docs/) · [OpenAPI JSON](https://tomato-live-jg26.antiquecord8.chatgpt.site/openapi.json) · [Health](https://tomato-live-jg26.antiquecord8.chatgpt.site/health) · [CI](https://github.com/TheJackHacker143/tomato-live/actions)
 
 Food delivery dispatch and tracking for the India AI Open backend brief. A customer places an order, the mock provider confirms payment, a restaurant marks the food ready and an asynchronous worker offers the pickup to a nearby rider. Customers see the rider move and receive a changing ETA.
 
@@ -10,7 +10,7 @@ Food delivery dispatch and tracking for the India AI Open backend brief. A custo
 2. Expand the four accept requests in **API activity**. One should return `200` and three should return `409`. The rider takes a second compatible order on the same route.
 3. Click **Where is my order?** during the ride, then ask again after delivery. Compare the answer with the status in the order history. **Export JSON** saves the run for inspection.
 
-The public sandbox uses synthetic records and accelerated GPS. Its MongoDB replica set runs on the same free instance. **A spin-down, restart or redeploy resets the data.** Create fresh actors for a new session. Use a separate persistent replica set for data that must survive a restart.
+The public sandbox uses synthetic records and accelerated GPS. Express and MongoDB share one free Render instance. **A spin-down, restart or redeploy resets the data.** Create fresh actors for a new session. Use a separate persistent replica set for data that must survive a restart.
 
 Read [the design and race conditions](ARCHITECTURE.md) or [the results by environment](TEST-RESULTS.md). The public host delivered 12/12 orders in a five-rider check. The separate 300-order benchmark runs on 100 simulated riders locally and in CI.
 
@@ -128,13 +128,15 @@ socket.on('complete', () => socket.disconnect())
 | M7 | Local Naive Bayes intent model with three actual function calls, verified order data and rule-based delay categories. No hosted LLM or API key. |
 | G1–G2 | Race integration tests and a moving-rider simulator |
 | Extras | Paired delivery routes, busy-restaurant priority within a worker scan, API limits on actor creation and support |
-| Hosting | Public Render Free demo with Node.js 24, Express 5, React 19 and MongoDB 7.0.24. The Dockerfile supports a separate persistent replica set. |
+| Hosting | Public gateway for the React 19 demo. Render Free runs Node.js 24, Express 5 and MongoDB 7.0.24. The Dockerfile supports a separate persistent replica set. |
 
 ## Deployment
 
-The [evaluation instance](https://tomato-live-jg26.onrender.com/) runs the [tested application revision](https://github.com/TheJackHacker143/tomato-live/commit/1dc4127cb4164c561f8d42cba52e2cea3de98b88) on a single Render Free web service in Singapore. Auto-deploy is off. Deploy a reviewed revision manually after changing application code.
+Use the [public base URL](https://tomato-live-jg26.antiquecord8.chatgpt.site) for the demo and API tests. The gateway serves the React build and OpenAPI document. It forwards API requests, tracking streams and health checks to the same Express service. Both URLs share one database and one dispatch queue.
 
-Check [health](https://tomato-live-jg26.onrender.com/health) before running the API suite. A successful response confirms a MongoDB ping. `evaluation: true` enables the actor endpoint. `storage: local` means the app launched MongoDB on the same host. `storage: external` means the server connected using `MONGODB_URI`. To verify persistence, create an order, restart the API with the same database and JWT secret, then read the original order and replay its original creation key.
+The [Render backend](https://tomato-live-jg26.onrender.com/) runs the [tested application revision](https://github.com/TheJackHacker143/tomato-live/commit/1dc4127cb4164c561f8d42cba52e2cea3de98b88) on a single Render Free web service in Singapore. Auto-deploy is off. After a code change, deploy the reviewed backend revision manually and refresh the gateway assets from the same source.
+
+Check [health](https://tomato-live-jg26.antiquecord8.chatgpt.site/health) before running the API suite. A successful response confirms a MongoDB ping. `evaluation: true` enables the actor endpoint. `storage: local` means the app launched MongoDB on the same host. `storage: external` means the server connected using `MONGODB_URI`. To verify persistence, create an order, restart the API with the same database and JWT secret, then read the original order and replay its original creation key.
 
 <details>
 <summary>How to reproduce the disposable evaluation host</summary>
@@ -190,3 +192,5 @@ On 24 December 2026, Codex prepared the public source tree and checked that the 
 On 25 December 2026, Codex configured the free evaluation host, exercised the live API and browser flow with synthetic orders, tested timeout and offline behavior, and documented the results and storage limitations.
 
 On 26 December 2026, Codex updated dispatch queries, JWT key handling, health reporting, the React demo and the API checks. Four new regression tests cover GPS range, offline acceptance, concurrent cancellation and restarting with the same database. During development, a query projection omitted two fields needed for reservation. Integration tests exposed the mistake and both fields were restored before deployment. The public workflow now runs both burst and paced benchmarks.
+
+On 27 December 2026, Codex deployed the public gateway with the React build and OpenAPI document, ran the browser simulation and contract checks against its public URL, checked the GitHub Actions results and updated the deployment notes.
