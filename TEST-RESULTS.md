@@ -1,5 +1,23 @@
 # Tomato Live verification
 
+## Public recheck · 27 December 2026
+
+The same [application revision](https://github.com/TheJackHacker143/tomato-live/commit/1dc4127cb4164c561f8d42cba52e2cea3de98b88) was still live. The repository, dashboard, Swagger and OpenAPI returned HTTP 200 without login. The first health request took 20.66 seconds and reported `evaluation: true` and `storage: local`. This is one observed startup time. A free host may take longer.
+
+The [contract script](scripts/verify-contract.js) passed again with 24 HTTP requests plus the tracking stream. The first snapshot showed PICKED_UP and 328 seconds remaining. The final read, support answer and timeline agreed on DELIVERED.
+
+### How to inspect one dispatch
+
+| Action | What to look for | Code to open |
+| --- | --- | --- |
+| Open the [demo](https://tomato-live-jg26.onrender.com/) and run the simulation | The API activity shows two creates, payment confirmation and restaurant updates. READY queues the work. | [Order transitions](server/orders.js) and [payment verification](server/payments.js) |
+| Expand the competing accept requests | For one offer, expect a single 200 and three 409 responses. The rider already has a reserved slot. | [Reservation and acceptance](server/dispatch.js) |
+| Watch the two deliveries and ask about Stop B | Compare the version in the answer with live events. A newer state replaces an older answer. | [Tracking](server/tracking.js), [support tools](server/support.js) and [React](client/src/Support.jsx) |
+| Run `npm run timeout` locally | The first rider misses the 30-second deadline. Another rider accepts the same order under a new offer ID. | [Wall-clock test](scripts/timeout.js) |
+| Run `npm test` locally | In the restart test, MongoDB remains running. The restarted API recovers the job and the idempotency key. | [Integration tests](tests/integration.test.js) |
+
+For performance evidence, see [the verified CI run](https://github.com/TheJackHacker143/tomato-live/actions/runs/51930492318). All 15 tests passed. The paced run generated 2,400 location updates from 100 moving riders. All 300 orders had distinct assignments, all 300 duplicate accepts were rejected and peak load was two. The 95th percentile from READY request to observed offer was 423 ms in CI. The public service was checked separately.
+
 ## 26 December 2026
 
 ### Public Render service
