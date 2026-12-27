@@ -2,18 +2,16 @@
 import { randomUUID } from 'node:crypto'
 import { setTimeout as wait } from 'node:timers/promises'
 import assert from 'node:assert/strict'
-import { startLocalMongo } from '../server/database.js'
+import { isolatedDB } from './test-db.js'
 import { startServer } from '../server/index.js'
 import { client } from './client.js'
 
-const replica = await startLocalMongo(true)
-process.env.MONGODB_URI = replica.getUri('timeout')
 process.env.JWT_SECRET = randomUUID()
 process.env.WEBHOOK_SECRET = randomUUID()
 process.env.ENABLE_EVAL = 'true'
 let app
 try {
-  app = await startServer({ port: 0 })
+  app = await startServer({ port: 0, db: await isolatedDB() })
   const api = client(app.url, process.env.WEBHOOK_SECRET)
   const {
     riders: [first, second],
@@ -48,5 +46,4 @@ try {
   console.log('Second rider accepted the same order with a fresh offer. Passed.')
 } finally {
   await app?.close()
-  await replica.stop()
 }

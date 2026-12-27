@@ -10,12 +10,14 @@ const settings = [
   'WEBHOOK_SECRET=' + newKey(),
   'ENABLE_EVAL=true',
   'PORT=3000',
-  'MONGODB_URI=',
+  'DB_DRIVER=mysql',
+  'MYSQL_URL=',
+  'SQLITE_PATH=./data/tomato.db',
   ''
 ]
 try {
   writeFileSync('.env', settings.join('\n'), { flag: 'wx', mode: 0o600 })
-  console.log('Local .env created. Next run npm run dev.')
+  console.log('Local .env created. Set MYSQL_URL in .env, then run npm run dev.')
 } catch (error) {
   if (error.code !== 'EEXIST') throw error
   console.log('Kept your existing .env.')

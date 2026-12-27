@@ -15,9 +15,7 @@ assert(
 )
 let call = 0
 async function transport(url, params) {
-  // A sleeping free host may take a minute to boot. Only the initial GET gets extra time.
-  const initial = new URL(url).pathname === '/health'
-  const signal = initial ? AbortSignal.timeout(90000) : params.signal
+  const signal = params.signal
   const r = await fetch(url, { ...params, signal, redirect: 'error' })
   const path = new URL(url).pathname.replace(/[a-f\d-]{36}/g, ':id')
   console.log(++call, path, r.status)
@@ -103,7 +101,10 @@ const ans = await c.send('/api/support/ask', customer, {
   question: 'Why is it late?'
 })
 assert.equal(ans.status, 'PICKED_UP')
-assert.deepEqual(ans.tool_calls.map((tool) => tool.name), ['get_order', 'get_tracking', 'classify_delay'])
+assert.deepEqual(
+  ans.tool_calls.map((tool) => tool.name),
+  ['get_order', 'get_tracking', 'classify_delay']
+)
 await ping(o.delivery_location)
 const closer = await c.get(o, customer)
 assert(closer.tracking.eta_seconds < frame.eta_seconds, 'ETA should decrease at the destination')
@@ -116,7 +117,8 @@ const closed = await c.send('/api/support/ask', customer, {
 assert.equal(closed.status, 'DELIVERED')
 assert.equal(closed.tracking.eta_seconds, 0)
 const timeline = await c.send('/api/orders/' + o.id + '/timeline', customer)
-assert.deepEqual(timeline.events.map((entry) => entry.event), [
-  'PLACED', 'PAID', 'ACCEPTED', 'READY', 'ASSIGNED', 'PICKED_UP', 'DELIVERED'
-])
+assert.deepEqual(
+  timeline.events.map((entry) => entry.event),
+  ['PLACED', 'PAID', 'ACCEPTED', 'READY', 'ASSIGNED', 'PICKED_UP', 'DELIVERED']
+)
 console.log('Contract verification passed')
