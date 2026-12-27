@@ -1,15 +1,12 @@
-// Haversine formula. Estimate straight-line distance between two GPS points.
-export function distanceKm(a, b) {
-  const radians = (degrees) => (degrees * Math.PI) / 180
-  const deltaLat = radians(b.lat - a.lat)
-  const deltaLng = radians(b.lng - a.lng)
-  const h =
-    Math.sin(deltaLat / 2) ** 2 +
-    Math.cos(radians(a.lat)) * Math.cos(radians(b.lat)) * Math.sin(deltaLng / 2) ** 2
-  return 6371 * 2 * Math.asin(Math.sqrt(Math.min(h, 1)))
+export const EARTH = 6371
+export function vector({ lat, lng }) {
+  const a = (lat * Math.PI) / 180,
+    b = (lng * Math.PI) / 180
+  return [Math.cos(a) * Math.cos(b), Math.cos(a) * Math.sin(b), Math.sin(a)]
 }
-
-export function riderLocation(rider) {
-  const [lng, lat] = rider.point.coordinates
-  return { lat, lng, seen_at: rider.seenAt.getTime() }
+export function km(a, b) {
+  const u = vector(a),
+    v = vector(b)
+  const chord = Math.hypot(...u.map((n, i) => n - v[i]))
+  return 2 * EARTH * Math.asin(Math.min(1, chord / 2))
 }

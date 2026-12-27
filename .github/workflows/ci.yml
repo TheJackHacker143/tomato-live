@@ -4,8 +4,8 @@ permissions:
   contents: read
 jobs:
   test:
-    runs-on: ubuntu-22.04
-    timeout-minutes: 10
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -13,9 +13,13 @@ jobs:
           node-version: 24
           cache: npm
       - run: npm ci
-      - run: npm run build
+      - run: npm run build:edge
       - run: npm test
-      - name: Race two accepts per order in a 300-order burst
+      - name: Exercise the packaged Worker and React client
+        run: node scripts/edge-check.js
+      - name: Race reservations and acceptances on InnoDB
+        run: bash scripts/mysql-ci.sh
+      - name: Race two accepts per order in a 300-order SQLite burst
         run: npm run benchmark
       - name: Spread 300 orders across two minutes with 100 moving riders
         run: npm run benchmark -- --seconds=120

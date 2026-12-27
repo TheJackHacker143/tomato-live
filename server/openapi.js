@@ -314,8 +314,8 @@ const endpoints = [
 export const openapi = {
   openapi: '3.0.3',
   info: {
-    title: 'Tomato Live MERN',
-    version: '3.0.0',
+    title: 'Tomato Live SQL',
+    version: '4.0.0',
     description:
       'Order dispatch and tracking. Money in paise. Timestamps in Unix milliseconds unless specified.'
   },

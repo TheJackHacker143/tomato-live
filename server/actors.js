@@ -1,63 +1,78 @@
-import { randomUUID } from 'node:crypto'
-import { issueToken } from './auth.js'
-import { check, coordinates, geoPoint, integer, validate } from './validation.js'
+import { vector } from './geo.js'
+import { issue } from './auth.js'
+import { sql, NOW, integer, point, uuid, validate } from './validation.js'
 
-export async function createActors(db, input, demo = false) {
-  const near = coordinates(input.near)
-  const capacity = integer(input.rider_capacity ?? 2, 1, 10, 'rider_capacity')
-  // A demo gets its own pool so website visitors cannot take judge orders.
-  const pool = demo ? randomUUID() : 'eval'
-  const result = { riders: [], restaurants: [], customers: [] }
-  const actorDocs = []
-  const riderDocs = []
-
-  for (const role of ['customer', 'restaurant', 'rider']) {
-    const group = role + 's'
-    const count = integer(input[group] ?? 0, 0, 500, group)
-    for (let i = 0; i < count; i++) {
-      const id = randomUUID()
-      const account = { id, token: issueToken(id, role) }
-      if (role === 'rider') {
-        account.capacity = capacity
-        riderDocs.push({
-          _id: id,
-          pool,
-          capacity,
-          point: geoPoint(near),
-          seenAt: new Date(),
-          sequence: 1,
-          slots: []
+function positionWrite(db, id, realm, p) {
+  return sql(
+    db,
+    `INSERT INTO positions(rider_id,realm,lat,lng,x,y,z,seen_at,seq)
+    VALUES(?,?,?,?,?,?,?,${NOW},1)
+`,
+    id,
+    realm,
+    p.lat,
+    p.lng,
+    ...vector(p)
+  )
+}
+export async function ping(db, id, body) {
+  const p = point(body)
+  // A rider receives one position row during registration. Pings replace only that row.
+  const [, rows] = await db.batch([
+    sql(
+      db,
+      `UPDATE positions SET lat=?,lng=?,x=?,y=?,z=?,seen_at=${NOW},seq=seq+1
+    WHERE rider_id=?`,
+      p.lat,
+      p.lng,
+      ...vector(p),
+      id
+    ),
+    sql(db, 'SELECT seen_at,seq FROM positions WHERE rider_id=?', id)
+  ])
+  const result = rows.results[0]
+  validate(result, 'Rider does not exist')
+  return { rider_id: id, ...p, ...result, online: true }
+}
+export async function seed(env, b, demo = false) {
+  const origin = point(b.near)
+  const capacity = integer(b.rider_capacity ?? 2, 1, 10, 'rider_capacity')
+  const counts = ['riders', 'restaurants', 'customers'].map((k) => integer(b[k] ?? 0, 0, 500, k))
+  validate(counts.some(Boolean), 'Request at least one actor')
+  const realm = demo ? uuid() : 'eval'
+  const out = { riders: [], restaurants: [], customers: [] }
+  const statements = [],
+    tokens = []
+  for (const [index, roleName] of ['rider', 'restaurant', 'customer'].entries()) {
+    for (let i = 0; i < counts[index]; i++) {
+      const id = uuid(),
+        cap = roleName === 'rider' ? capacity : 0
+      const offset = roleName === 'customer' ? 0.012 : 0
+      const p = { lat: Math.min(90, origin.lat + offset), lng: Math.min(180, origin.lng + offset) }
+      statements.push(
+        sql(
+          env.DB,
+          'INSERT INTO actors(id,role,capacity,lat,lng,realm) VALUES(?,?,?,?,?,?)',
+          id,
+          roleName,
+          cap,
+          p.lat,
+          p.lng,
+          realm
+        )
+      )
+      if (cap) statements.push(positionWrite(env.DB, id, realm, p))
+      const actor = { id }
+      if (cap) actor.capacity = cap
+      out[roleName + 's'].push(actor)
+      tokens.push(
+        issue(env.JWT_SECRET, id, roleName).then((token) => {
+          actor.token = token
         })
-      } else {
-        const location =
-          role === 'customer'
-            ? { lat: Math.min(90, near.lat + 0.012), lng: Math.min(180, near.lng + 0.012) }
-            : near
-        actorDocs.push({ _id: id, role, pool, location })
-      }
-      result[group].push(account)
+      )
     }
   }
-  validate(actorDocs.length + riderDocs.length > 0, 'Request at least one actor')
-  if (actorDocs.length) await db.actors.insertMany(actorDocs)
-  if (riderDocs.length) await db.riders.insertMany(riderDocs)
-  return result
-}
-
-export async function updateLocation(db, riderId, input) {
-  const location = coordinates(input)
-  // Ek rider, ek document. Har ping par purani location replace hoti hai.
-  const rider = await db.riders.findOneAndUpdate(
-    { _id: riderId },
-    { $set: { point: geoPoint(location) }, $currentDate: { seenAt: true }, $inc: { sequence: 1 } },
-    { returnDocument: 'after', projection: { seenAt: 1, sequence: 1 } }
-  )
-  check(rider, 404, 'RIDER_NOT_FOUND', 'Unknown rider')
-  return {
-    rider_id: riderId,
-    ...location,
-    seen_at: rider.seenAt.getTime(),
-    seq: rider.sequence,
-    online: true
-  }
+  await Promise.all(tokens)
+  for (let i = 0; i < statements.length; i += 80) await env.DB.batch(statements.slice(i, i + 80))
+  return out
 }

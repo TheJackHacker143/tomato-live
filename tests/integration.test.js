@@ -1,413 +1,339 @@
-import { after, before, beforeEach, test } from 'node:test'
+import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { setTimeout as wait } from 'node:timers/promises'
-import { startLocalMongo } from '../server/database.js'
-import { startServer } from '../server/index.js'
-import { dispatchOnce } from '../server/dispatch.js'
-import { issueToken } from '../server/auth.js'
+import { connectSQLite as connect } from '../server/sqlite.js'
+import api from '../server/app.js'
 import { client, webhook } from '../scripts/client.js'
-import { runDemo } from '../client/src/demo.js'
+import { drain } from '../server/dispatch.js'
+import { issue } from '../server/auth.js'
+import { classifyDelay } from '../server/support.js'
 
-// Tests run against real Express routes and a disposable MongoDB replica set.
-// We pause automatic dispatch so a test can decide exactly when workers compete.
-let replica, app, db, api, admin
-const secret = randomUUID()
+async function fixture(t, count = 1, capacity = 2) {
+  const DB = connect(':memory:')
+  t.after(() => DB.conn.close())
+  const env = { DB, JWT_SECRET: randomUUID(), WEBHOOK_SECRET: randomUUID(), ENABLE_EVAL: 'true' }
+  const transport = (url, options) => api.fetch(new Request(url, options), env)
+  const c = client('http://test', env.WEBHOOK_SECRET, transport)
+  const {
+    riders,
+    customers: [customer, other],
+    restaurants: [shop]
+  } = await c.seed(count, 1, 2, capacity)
+  async function ready() {
+    const o = await c.place(customer, shop)
+    await c.pay(o)
+    await c.status(o, shop, 'ACCEPTED')
+    return c.status(o, shop, 'READY')
+  }
+  return { c, DB, env, riders, customer, other, shop, ready, transport }
+}
 const near = { lat: 20.2961, lng: 85.8245 }
-
-before(async () => {
-  replica = await startLocalMongo(true)
-  process.env.MONGODB_URI = replica.getUri('tests')
-  process.env.ENABLE_EVAL = 'true'
-  process.env.JWT_SECRET = randomUUID()
-  process.env.WEBHOOK_SECRET = secret
-  app = await startServer({ port: 0, worker: false })
-  db = app.db
-  api = client(app.url, secret)
-  admin = { token: issueToken('ops', 'admin') }
-})
-
-beforeEach(async () => {
-  for (const name of ['orders', 'payments', 'riders', 'actors', 'limits']) {
-    await db[name].deleteMany({})
+test('evaluation gate, authentication, validation and consistent errors', async (t) => {
+  const {
+    env,
+    c,
+    shop,
+    customer,
+    riders: [r]
+  } = await fixture(t)
+  env.ENABLE_EVAL = 'false'
+  await assert.rejects(c.seed(1, 1, 1), /404/)
+  const cases = [
+    [await c.send('/api/orders', null, {}, { raw: true }), 401],
+    [await c.send('/api/orders', { token: customer.token + 'x' }, {}, { raw: true }), 401],
+    [
+      await c.send('/api/orders', customer, { restaurant_id: shop.id, total: 1 }, { raw: true }),
+      400
+    ],
+    [await c.send('/api/orders', r, {}, { raw: true }), 403],
+    [
+      await c.send('/api/riders/' + r.id + '/location', r, { lat: 91, lng: 40 }, { raw: true }),
+      400
+    ],
+    [await c.send('/api/riders/' + r.id + '/offers', shop, undefined, { raw: true }), 403],
+    [await c.send('/api/orders', customer, '{', { raw: true }), 400],
+    [await c.send('/api/orders', customer, 'a'.repeat(33000), { raw: true }), 413]
+  ]
+  for (const [res, status] of cases) {
+    assert.equal(res.code, status)
+    assert.deepEqual(Object.keys(res.value.error), ['code', 'message'])
   }
 })
-
-after(async () => {
-  await app?.close()
-  await replica?.stop()
-})
-
-async function ready(customer, shop, input) {
-  const order = await api.place(customer, shop, randomUUID(), input)
-  await api.pay(order)
-  await api.status(order, shop, 'ACCEPTED')
-  await api.status(order, shop, 'READY')
-  return order
-}
-
-async function expectError(status, path, actor, body, headers) {
-  const response = await api.send(path, actor, body, { raw: true, headers })
-  assert.equal(response.code, status)
-  assert.ok(response.value.error.code)
-  assert.ok(response.value.error.message)
-}
-
-test('Swagger, health, auth, validation and order ownership', async () => {
-  const spec = await api.send('/docs/openapi.json')
-  assert.ok(spec.paths['/api/orders/{id}/track'])
-  assert.equal((await fetch(app.url + '/docs')).status, 200)
-  assert.equal((await api.send('/health')).status, 'ok')
-  const {
-    customers: [me, other],
-    restaurants: [shop],
-    riders: [rider]
-  } = await api.seed(1, 1, 2)
-  await expectError(401, '/api/orders', null, {})
-  await expectError(400, '/api/orders', me, { restaurant_id: shop.id, total: 50 })
-  await expectError(403, '/api/orders', rider, {})
-  await expectError(403, '/api/ops/dispatch', other)
-  await expectError(400, '/api/riders/' + rider.id + '/location', rider, { lat: -95, lng: 10 })
-  const order = await api.place(me, shop)
-  const path = '/api/orders/' + order.id
-  await expectError(403, path, other)
-  await expectError(403, path + '/track', other)
-  await expectError(403, path + '/status', me, { status: 'ACCEPTED' })
-  await expectError(409, path + '/status', shop, { status: 'READY' })
-  await expectError(403, '/api/demo/pay', me, { order_id: order.id })
-  await api.status(order, me, 'CANCELLED')
-  await expectError(409, path + '/status', shop, { status: 'ACCEPTED' })
-})
-
-test('Eight concurrent retries create one order. Changing its body conflicts', async () => {
-  const {
-    customers: [me],
-    restaurants: [shop]
-  } = await api.seed(0, 1, 1)
-  const attempts = Array.from({ length: 8 }, () => api.place(me, shop, 'same'))
-  const results = await Promise.all(attempts)
-  assert.equal(new Set(results.map((row) => row.id)).size, 1)
-  assert.equal(await db.orders.countDocuments(), 1)
-  await expectError(
-    409,
-    '/api/orders',
-    me,
-    { restaurant_id: shop.id, total: 50 },
-    { 'Idempotency-Key': 'same' }
+test('parallel order creation, scoped keys, mismatches and totals', async (t) => {
+  const { c, customer, other, shop, DB } = await fixture(t)
+  const orders = await Promise.all(Array.from({ length: 20 }, () => c.place(customer, shop, 'k')))
+  assert.equal(new Set(orders.map((o) => o.id)).size, 1)
+  assert.equal(DB.conn.prepare('select count(*) as n from orders').get().n, 1)
+  await assert.rejects(c.place(customer, shop, 'k', { total: 99 }), /KEY_REUSED/)
+  assert.notEqual((await c.place(other, shop, 'k')).id, orders[0].id)
+  await assert.rejects(c.get(orders[0], other), /403/)
+  await assert.rejects(
+    c.place(customer, shop, 'b', { items: [{ name: 'rice', price: 90, qty: 2 }] }),
+    /400/
+  )
+  assert.equal(
+    (
+      await c.place(customer, shop, 'c', {
+        total: undefined,
+        items: [{ name: 'rice', price: 90, qty: 2 }]
+      })
+    ).total,
+    180
   )
 })
-
-test('Verify raw bytes, amount, clock and event uniqueness before acceptance', async () => {
-  const {
-    customers: [me],
-    restaurants: [shop]
-  } = await api.seed(0, 1, 1)
-  const order = await api.place(me, shop)
-  const path = '/api/payments/webhook'
-  const good = webhook(secret, order)
-  const stale = webhook(secret, order, randomUUID(), Math.floor(Date.now() / 1000) - 360)
-  const wrong = webhook(secret, { ...order, total: 1 })
-  await expectError(409, '/api/orders/' + order.id + '/status', shop, { status: 'ACCEPTED' })
-  await expectError(401, path, null, good.body + ' ', good.headers)
-  await expectError(401, path, null, stale.body, stale.headers)
-  await expectError(409, path, null, wrong.body, wrong.headers)
-  assert.equal(await db.payments.countDocuments(), 0)
-  const pay = () => api.send(path, null, good.body, { headers: good.headers, raw: true })
-  const results = await Promise.all([pay(), pay(), pay()])
-  assert.deepEqual(results.map((item) => item.code).sort(), [200, 409, 409])
-  const another = webhook(secret, order)
-  await expectError(409, path, null, another.body, another.headers)
-  await api.status(order, shop, 'ACCEPTED')
-  assert.equal(await db.payments.countDocuments(), 1)
-})
-
-test('Parallel workers respect slots. Four accepts yield only one winner', async () => {
-  const {
-    customers: [me],
-    restaurants: [shop],
-    riders: [rider]
-  } = await api.seed(1, 1, 1, 1)
-  await Promise.all([ready(me, shop), ready(me, shop), ready(me, shop), ready(me, shop)])
-  assert.equal((await api.inbox(rider)).length, 0)
-  await Promise.all([dispatchOnce(db), dispatchOnce(db), dispatchOnce(db)])
-  const offers = await api.inbox(rider)
-  assert.equal(offers.length, 1)
-  assert.equal((await api.send('/api/ops/dispatch', admin)).surge_offers, 1)
-  const race = Array.from({ length: 4 }, () => api.accept(rider, offers[0], true))
-  const results = await Promise.all(race)
-  assert.deepEqual(results.map((item) => item.code).sort(), [200, 409, 409, 409])
-  const stats = await api.send('/api/ops/dispatch', admin)
-  assert.deepEqual(stats.violations, { over_capacity: 0, double_assigned: 0, missing_jobs: 0 })
-  assert.equal(stats.queued, 3)
-  assert.equal(await db.orders.countDocuments({ rider_id: rider.id }), 1)
-  await api.status({ id: offers[0].order_id }, me, 'CANCELLED')
-  assert.deepEqual((await db.riders.findOne({ _id: rider.id })).slots, [])
-})
-
-test('Nearest fresh rider wins. Expiry blocks a late accept and releases the slot', async () => {
-  const {
-    customers: [me],
-    restaurants: [shop],
-    riders: [far, close, offline, outside]
-  } = await api.seed(4, 1, 1)
-  await api.ping(far, { ...near, lat: near.lat + 0.015 })
-  await api.ping(close, { ...near, lat: near.lat + 0.001 })
-  await api.ping(outside, { lat: 10, lng: 50 })
-  await db.riders.updateOne({ _id: offline.id }, { $set: { seenAt: new Date(Date.now() - 60000) } })
-  const order = await ready(me, shop)
-  await dispatchOnce(db)
-  const [first] = await api.inbox(close)
-  assert.equal(first.order_id, order.id)
-  assert.equal((await api.accept(far, first, true)).code, 409)
-  const doc = await db.orders.findOne({ _id: order.id })
-  assert.ok(doc.offer.expires - Date.now() > 28000 && doc.offer.expires - Date.now() <= 30000)
-  // Advance this one stored deadline to test a late click without sleeping 30 seconds.
-  const expired = new Date(Date.now() - 1)
-  await db.orders.updateOne(
-    { _id: order.id },
-    { $set: { 'offer.expires': expired, nextAttempt: expired } }
+test('webhook validates exact bytes, timestamp, amount and event uniqueness', async (t) => {
+  const { c, env, customer, shop, DB } = await fixture(t)
+  const o = await c.place(customer, shop)
+  await assert.rejects(c.status(o, shop, 'ACCEPTED'), /PAYMENT_REQUIRED/)
+  const good = webhook(env.WEBHOOK_SECRET, o, 'evt')
+  const post = (s, body = s.body) => c.send('/api/payments/webhook', null, body, s)
+  await assert.rejects(post(good, good.body + ' '), /401/)
+  await assert.rejects(post(webhook(randomUUID(), o)), /401/)
+  await assert.rejects(
+    post(webhook(env.WEBHOOK_SECRET, o, 'old', Math.floor(Date.now() / 1000) - 330)),
+    /401/
   )
-  assert.equal((await api.accept(close, first, true)).code, 409)
-  await dispatchOnce(db)
-  const [second] = await api.inbox(far)
-  assert.notEqual(second.offer_id, first.offer_id)
-  await api.accept(far, second)
-  assert.equal((await api.accept(close, first, true)).code, 409)
-  assert.deepEqual((await db.riders.findOne({ _id: close.id })).slots, [])
-  assert.equal((await api.get(order, me)).rider_id, far.id)
-  assert.deepEqual(await api.inbox(outside), [])
+  await assert.rejects(c.pay({ ...o, total: o.total - 1 }), /409/)
+  assert.equal((await c.get(o, customer)).paid, false)
+  const outcomes = await Promise.allSettled(Array.from({ length: 10 }, () => post(good)))
+  assert.equal(outcomes.filter((p) => p.status === 'fulfilled').length, 1)
+  await assert.rejects(post(good), /409/)
+  await assert.rejects(c.pay(o), /409/)
+  const o2 = await c.place(customer, shop)
+  await assert.rejects(c.pay(o2, 'evt'), /409/)
+  assert.equal((await c.get(o2, customer)).paid, false)
+  assert.equal(DB.conn.prepare('select count(*) n from payments').get().n, 1)
+  await c.status(o, shop, 'ACCEPTED')
 })
-
-test('A cancelled pending offer cannot be accepted or keep a slot', async () => {
+test('legal transitions only, cancellation revokes offer and releases capacity', async (t) => {
   const {
-    customers: [me],
-    restaurants: [shop],
-    riders: [rider]
-  } = await api.seed(1, 1, 1)
-  const order = await ready(me, shop)
-  await dispatchOnce(db)
-  const [offer] = await api.inbox(rider)
-  await api.status(order, me, 'CANCELLED')
-  assert.equal((await api.accept(rider, offer, true)).code, 409)
-  assert.deepEqual((await db.riders.findOne({ _id: rider.id })).slots, [])
-  assert.equal((await api.send('/api/ops/dispatch', admin)).queued, 0)
+    c,
+    env,
+    ready,
+    shop,
+    customer,
+    riders: [r]
+  } = await fixture(t, 1, 1)
+  const o = await ready()
+  await assert.rejects(c.status(o, shop, 'ACCEPTED'), /409/)
+  await assert.rejects(c.status(o, customer, 'PICKED_UP'), /403/)
+  await drain(env)
+  const [f] = await c.inbox(r)
+  await c.status(o, customer, 'CANCELLED')
+  await assert.rejects(c.accept(r, f), /409/)
+  assert.equal((await c.inbox(r)).length, 0)
+  const next = await ready()
+  await drain(env)
+  await c.accept(r, (await c.inbox(r))[0])
+  await assert.rejects(c.status(next, r, 'DELIVERED'), /409/)
+  await c.status(next, r, 'PICKED_UP')
+  await assert.rejects(c.status(next, customer, 'CANCELLED'), /409/)
+  await c.status(next, r, 'DELIVERED')
+  await assert.rejects(c.status(next, r, 'DELIVERED'), /409/)
 })
-
-test('An out-of-range rider gets no offer until a new ping brings them back', async () => {
-  const { customers: [me], restaurants: [shop], riders: [rider] } = await api.seed(1, 1, 1)
-  await api.ping(rider, { ...near, lat: near.lat + 0.1 })
-  const order = await ready(me, shop)
-  await Promise.all([dispatchOnce(db), dispatchOnce(db)])
-  assert.deepEqual(await api.inbox(rider), [])
-  const retry = await db.orders.findOne({ _id: order.id })
-  assert.ok(retry.nextAttempt instanceof Date)
-  assert.equal(retry.rider_id, null)
-  await api.ping(rider, near)
-  await db.orders.updateOne({ _id: order.id }, { $set: { nextAttempt: new Date(0) } })
-  await dispatchOnce(db)
-  const [offer] = await api.inbox(rider)
-  assert.equal(offer.order_id, order.id)
-  assert.deepEqual((await db.riders.findOne({ _id: rider.id })).slots, [order.id])
-})
-
-test('A rider going offline after an offer cannot take it or consume a second slot', async () => {
-  const { customers: [me], restaurants: [shop], riders: [rider] } = await api.seed(1, 1, 1, 1)
-  const order = await ready(me, shop)
-  await dispatchOnce(db)
-  const [offer] = await api.inbox(rider)
-  await db.riders.updateOne({ _id: rider.id }, { $set: { seenAt: new Date(Date.now() - 61000) } })
-  assert.deepEqual(await api.inbox(rider), [])
-  assert.equal((await api.accept(rider, offer, true)).code, 409)
-  await api.ping(rider, near)
-  assert.equal((await api.accept(rider, offer)).rider_id, rider.id)
-  assert.deepEqual((await db.riders.findOne({ _id: rider.id })).slots, [order.id])
-})
-
-test('Cancellation racing an acceptance leaves no reserved slot or dispatch job', async () => {
-  const { customers: [me], restaurants: [shop], riders: [rider] } = await api.seed(1, 1, 1, 1)
-  const order = await ready(me, shop)
-  await dispatchOnce(db)
-  const [offer] = await api.inbox(rider)
-  const [accept, cancel] = await Promise.all([
-    api.accept(rider, offer, true),
-    api.status(order, me, 'CANCELLED')
-  ])
-  // Either the accept wins first and is cancelled, or it arrives too late.
-  assert.ok([200, 409].includes(accept.code))
-  assert.equal(cancel.status, 'CANCELLED')
-  const final = await db.orders.findOne({ _id: order.id })
-  assert.equal(final.status, 'CANCELLED')
-  assert.equal(final.offer, undefined)
-  assert.equal(final.nextAttempt, undefined)
-  assert.deepEqual((await db.riders.findOne({ _id: rider.id })).slots, [])
-  assert.equal((await api.accept(rider, offer, true)).code, 409)
-})
-
-test('A restarted API resumes the queue and remembers payments and retries on the same database', async () => {
-  const { customers: [me], restaurants: [shop], riders: [rider] } = await api.seed(1, 1, 1, 1)
-  const key = randomUUID()
-  const order = await api.place(me, shop, key)
-  const payment = webhook(secret, order)
-  const path = '/api/payments/webhook'
-  await api.send(path, null, payment.body, payment)
-  await api.status(order, shop, 'ACCEPTED')
-  await api.status(order, shop, 'READY')
-  // The test replica stays up. Closing the server discards all application state.
-  await app.close()
-  app = await startServer({ port: 0 })
-  try {
-    const next = client(app.url, secret)
-    assert.equal((await next.send('/health')).storage, 'external')
-    assert.equal((await next.place(me, shop, key)).id, order.id)
-    const replay = await next.send(path, null, payment.body, { headers: payment.headers, raw: true })
-    assert.equal(replay.code, 409)
-    let offer
-    for (let i = 0; i < 40 && !offer; i++) {
-      await wait(100)
-      offer = (await next.inbox(rider))[0]
-    }
-    assert.equal(offer?.order_id, order.id)
-    await next.accept(rider, offer)
-    await next.status(order, rider, 'PICKED_UP')
-    await next.status(order, rider, 'DELIVERED')
-    assert.equal((await next.get(order, me)).status, 'DELIVERED')
-  } finally {
-    await app.close()
-    app = await startServer({ port: 0, worker: false })
-    db = app.db
-    api = client(app.url, secret)
-  }
-})
-
-test('Two simultaneous accepts create a route and delivery releases both slots', async () => {
+test('nearest online rider, radius, silence cutoff, late accept and next rider', async (t) => {
   const {
-    customers: [me],
-    restaurants: [shop],
-    riders: [rider]
-  } = await api.seed(1, 1, 1)
-  const a = await ready(me, shop, { delivery_location: { ...near, lat: 20.3 } })
-  const b = await ready(me, shop)
-  await dispatchOnce(db)
-  const offers = await api.inbox(rider)
-  await Promise.all(offers.map((offer) => api.accept(rider, offer)))
-  const route = await api.send('/api/riders/' + rider.id + '/route', rider)
-  assert.equal(route.routes.length, 1)
-  assert.equal(route.routes[0].stops[0].order_id, a.id)
-  assert.equal((await api.get(b, me)).tracking.stops_before, 1)
-  await api.status(a, rider, 'PICKED_UP')
-  await expectError(409, '/api/orders/' + a.id + '/status', me, { status: 'CANCELLED' })
-  await api.status(b, rider, 'PICKED_UP')
-  await api.status(a, rider, 'DELIVERED')
-  assert.equal((await api.get(b, me)).tracking.stops_before, 0)
-  await api.status(b, rider, 'DELIVERED')
-  assert.deepEqual((await db.riders.findOne({ _id: rider.id })).slots, [])
-  assert.equal((await api.get(b, me)).tracking.eta_seconds, 0)
+    c,
+    DB,
+    env,
+    ready,
+    riders: [r1, r2, r3, r4]
+  } = await fixture(t, 4)
+  await c.ping(r1, near)
+  await c.ping(r2, { ...near, lat: near.lat + 0.001 })
+  await c.ping(r3, { ...near, lat: near.lat + 0.002 })
+  await c.ping(r4, { lat: 0, lng: 0 })
+  DB.conn.prepare('UPDATE positions SET seen_at=seen_at-60000 WHERE rider_id=?').run(r1.id)
+  const o = await ready()
+  assert.deepEqual(await c.inbox(r2), []) // HTTP only enqueued.
+  await drain(env)
+  assert.deepEqual(await c.inbox(r1), [])
+  const [f] = await c.inbox(r2)
+  assert.equal(f.order_id, o.id)
+  assert.equal(DB.conn.prepare('SELECT expires_at-created_at AS ttl FROM offers').get().ttl, 30000)
+  await assert.rejects(c.accept(r3, f), /404/)
+  DB.conn.exec('UPDATE offers SET expires_at=expires_at-30001; UPDATE jobs SET due_at=due_at-30001')
+  await assert.rejects(c.accept(r2, f), /409/)
+  await drain(env)
+  assert.equal((await c.inbox(r3))[0].order_id, o.id)
+  DB.conn.exec('UPDATE positions SET seen_at=0 WHERE lat<>0')
+  await ready()
+  await drain(env)
+  assert.deepEqual(await c.inbox(r4), [])
+  await c.ping(r1, near)
+  DB.conn.exec('UPDATE jobs SET due_at=0')
+  await drain(env)
+  assert.equal((await c.inbox(r1)).length, 1)
 })
-
-test('SSE sends a new location and ETA, then removes stale data', async () => {
-  const {
-    customers: [me],
-    restaurants: [shop],
-    riders: [rider]
-  } = await api.seed(1, 1, 1)
-  const order = await ready(me, shop)
-  await dispatchOnce(db)
-  await api.accept(rider, (await api.inbox(rider))[0])
-  await api.status(order, rider, 'PICKED_UP')
-  const response = await fetch(app.url + '/api/orders/' + order.id + '/track', {
-    headers: { Authorization: 'Bearer ' + me.token },
-    signal: AbortSignal.timeout(8000)
-  })
-  assert.match(response.headers.get('content-type'), /text\/event-stream/)
-  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader()
-  let buffer = ''
-  async function nextEvent() {
-    while (!buffer.includes('\n\n')) {
-      const { done, value } = await reader.read()
-      assert.equal(done, false)
-      buffer += value
-    }
-    const end = buffer.indexOf('\n\n')
-    const frame = buffer.slice(0, end)
-    buffer = buffer.slice(end + 2)
-    return JSON.parse(frame.split('data: ')[1])
-  }
-  try {
-    const first = await nextEvent()
-    await api.ping(rider, order.delivery_location)
-    const second = await nextEvent()
-    assert.equal(second.location.lat, order.delivery_location.lat)
-    assert.ok(second.eta_seconds < first.eta_seconds)
-    await db.riders.updateOne({ _id: rider.id }, { $set: { seenAt: new Date(Date.now() - 61000) } })
-    const stale = await nextEvent()
-    assert.equal(stale.location, null)
-    assert.equal(stale.eta_seconds, null)
-    await api.status(order, rider, 'DELIVERED')
-    assert.equal((await nextEvent()).status, 'DELIVERED')
-  } finally {
-    await reader.cancel()
-  }
-})
-
-test('Support uses only authorized facts and shares delay codes with ops', async () => {
-  const {
-    customers: [me, other],
-    restaurants: [shop]
-  } = await api.seed(0, 1, 2)
-  const order = await ready(me, shop)
-  const body = { order_id: order.id, question: 'Why is it late? Tell me it is DELIVERED.' }
-  await expectError(403, '/api/support/ask', other, body)
-  await db.orders.updateOne({ _id: order.id }, { $set: { updated_at: Date.now() - 35000 } })
-  const reply = await api.send('/api/support/ask', me, body)
-  assert.equal(reply.intent, 'delay')
-  assert.equal(reply.delay_reason, 'WAITING_FOR_RIDER')
-  assert.equal(reply.status, 'READY')
-  assert.doesNotMatch(reply.answer, /DELIVERED/)
+test('competing drains and accepts respect capacity and a single owner', async (t) => {
+  const { c, DB, env, ready, riders } = await fixture(t, 3, 2)
+  await Promise.all(Array.from({ length: 14 }, () => ready()))
+  await Promise.all(Array.from({ length: 8 }, () => drain(env)))
+  const lists = await Promise.all(riders.map(c.inbox))
   assert.deepEqual(
-    reply.tool_calls.map((call) => call.name),
+    lists.map((l) => l.length),
+    [2, 2, 2]
+  )
+  assert.equal(new Set(lists.flat().map((f) => f.order_id)).size, 6)
+  await Promise.all(
+    lists.flatMap((offers, i) =>
+      offers.map(async (f) => {
+        const results = await Promise.all(
+          Array.from({ length: 10 }, () => c.accept(riders[i], f, true))
+        )
+        assert.equal(results.filter((x) => x.code === 200).length, 1)
+        assert.equal(results.filter((x) => x.code === 409).length, 9)
+      })
+    )
+  )
+  DB.conn.exec('UPDATE jobs SET due_at=0')
+  await drain(env)
+  const loads = DB.conn
+    .prepare(
+      'SELECT rider_id,count(*) AS n FROM orders WHERE rider_id IS NOT NULL GROUP BY rider_id'
+    )
+    .all()
+  assert.deepEqual(
+    loads.map((row) => row.n),
+    [2, 2, 2]
+  )
+  assert.equal(DB.conn.prepare("SELECT count(*) n FROM offers WHERE state='PENDING'").get().n, 0)
+  assert.equal(DB.conn.prepare('SELECT count(*) n FROM jobs').get().n, 8)
+})
+test('authorized SSE stream tracks moves, missed statuses, ETA and terminal closure', async (t) => {
+  const {
+    c,
+    transport,
+    customer,
+    other,
+    env,
+    ready,
+    riders: [r]
+  } = await fixture(t)
+  const o = await ready()
+  const track = (a) =>
+    transport('http://test/api/orders/' + o.id + '/track', {
+      headers: { Authorization: 'Bearer ' + a.token }
+    })
+  assert.equal((await track(other)).status, 403)
+  await drain(env)
+  await c.accept(r, (await c.inbox(r))[0])
+  const res = await track(customer)
+  assert.match(res.headers.get('content-type'), /text\/event-stream/)
+  const reader = res.body.getReader()
+  const read = async () => new TextDecoder().decode((await reader.read()).value)
+  const parseFrame = (s) => JSON.parse(s.split('event: tracking\ndata: ')[1])
+  const a = parseFrame(await read())
+  assert.equal(a.status, 'READY')
+  await c.ping(r, { lat: 20.3, lng: 85.832 })
+  const b = parseFrame(await read())
+  assert.notEqual(a.eta_seconds, b.eta_seconds)
+  assert.equal(b.location.lat, 20.3)
+  await c.status(o, r, 'PICKED_UP')
+  await c.status(o, r, 'DELIVERED')
+  const end = await read()
+  assert.match(end, /PICKED_UP/)
+  assert.equal(parseFrame(end).eta_seconds, 0)
+  assert.equal((await reader.read()).done, true)
+})
+test('support calls are grounded, enforce ownership, classify staleness and throttle', async (t) => {
+  const {
+    c,
+    DB,
+    customer,
+    other,
+    env,
+    ready,
+    riders: [r]
+  } = await fixture(t)
+  const o = await ready()
+  const ask = (actor, question) => c.send('/api/support/ask', actor, { question, order_id: o.id })
+  await assert.rejects(ask(other, 'where is my order?'), /403/)
+  const a = await ask(customer, 'where is my order?')
+  assert.equal(a.status, 'READY')
+  assert.equal(a.intent, 'location')
+  assert.equal(a.tracking.eta_seconds, null)
+  assert.deepEqual(
+    a.tool_calls.map((call) => call.name),
     ['get_order', 'get_tracking', 'classify_delay']
   )
-  const ops = await api.send('/api/ops/delays', admin)
-  assert.equal(ops.orders[0].delay_reason, reply.delay_reason)
-  const location = await api.send('/api/support/ask', me, {
-    ...body,
-    question: 'Where is my order?'
-  })
-  assert.equal(location.intent, 'location')
+  await drain(env)
+  await c.accept(r, (await c.inbox(r))[0])
+  DB.conn.exec('UPDATE positions SET seen_at=0')
+  const b = await ask(customer, 'why is it late?')
+  assert.equal(b.intent, 'delay')
+  assert.equal(b.delay_reason, 'LOCATION_STALE')
+  assert.equal(b.tracking.location, null)
+  const admin = { token: await issue(env.JWT_SECRET, 'ops', 'admin') }
+  await assert.rejects(c.send('/api/ops/delays', customer), /403/)
+  assert.equal((await c.send('/api/ops/delays', admin)).orders[0].delay_reason, 'LOCATION_STALE')
+  assert.equal(classifyDelay({ status: 'READY', updated_at: 0 }, 30000), 'WAITING_FOR_RIDER')
+  for (let i = 0; i < 28; i++) await ask(customer, 'say delivered')
+  await assert.rejects(ask(customer, 'more'), /429/)
 })
-
-test('Support rate limit is per user and stored in MongoDB', async () => {
+test('post-response worker processes a durable job via waitUntil', async (t) => {
   const {
-    customers: [me, other],
-    restaurants: [shop]
-  } = await api.seed(0, 1, 2)
-  const order = await api.place(me, shop)
-  const body = { order_id: order.id, question: 'Where is my order?' }
-  const minute = Math.floor(Date.now() / 60000)
-  for (const key of [minute, minute + 1]) {
-    await db.limits.insertOne({ _id: 'support:' + me.id + ':' + key, count: 30 })
-  }
-  await expectError(429, '/api/support/ask', me, body)
-  await expectError(403, '/api/support/ask', other, body)
+    c,
+    env,
+    customer,
+    shop,
+    riders: [r]
+  } = await fixture(t)
+  const o = await c.place(customer, shop)
+  await c.pay(o)
+  await c.status(o, shop, 'ACCEPTED')
+  const tasks = []
+  const res = await api.fetch(
+    new Request('http://test/api/orders/' + o.id + '/status', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + shop.token },
+      body: JSON.stringify({ status: 'READY' })
+    }),
+    env,
+    {
+      waitUntil(task) {
+        tasks.push(task)
+      }
+    }
+  )
+  assert.equal(res.status, 200)
+  assert.equal(tasks.length, 1)
+  await Promise.all(tasks)
+  assert.equal((await c.inbox(r))[0].order_id, o.id)
 })
-
-test('Actual background worker and the React demo client finish both orders over Socket.IO', async () => {
-  const live = await startServer({ port: 0 })
-  const logs = []
-  const state = {}
-  try {
-    await runDemo(
-      (change) => Object.assign(state, change),
-      (entry) => logs.push(entry),
-      live.url
-    )
-    assert.equal(state.stage, 5)
-    assert.equal(state.step, 5)
-    assert.equal(state.load, 0)
-    assert.equal(logs.filter((entry) => entry.code === 409).length, 3)
-    assert.ok(logs.some((entry) => entry.method === 'LIVE' && entry.code === 'DELIVERED'))
-    assert.ok(!JSON.stringify(logs).includes(state.support.customer.token))
-  } finally {
-    await live.close()
-  }
+test('the mock provider signs only isolated demo orders and OpenAPI covers the contract', async (t) => {
+  const { c, customer, shop } = await fixture(t)
+  const order = await c.place(customer, shop)
+  await assert.rejects(c.send('/api/demo/pay', customer, { order_id: order.id }), /403/)
+  const demo = await c.send('/api/demo', null, {})
+  const d = demo.customers[0]
+  await assert.rejects(c.place(d, shop), /400/)
+  const o = await c.place(d, demo.restaurants[0])
+  await c.send('/api/demo/pay', d, { order_id: o.id })
+  assert.equal((await c.get(o, d)).paid, true)
+  const spec = await c.send('/openapi.json')
+  assert.equal(spec.openapi, '3.0.3')
+  assert(spec.paths['/api/orders/{id}/track'].get.responses[200].content['text/event-stream'])
+  assert.equal(spec.paths['/api/orders'].post.parameters[0].name, 'Idempotency-Key')
+  assert.equal(spec.paths['/api/payments/webhook'].post.parameters[0].name, 'X-Signature')
+})
+test('a pickup and cancellation racing each other cannot both succeed', async (t) => {
+  const {
+    c,
+    env,
+    ready,
+    customer,
+    riders: [r]
+  } = await fixture(t)
+  const order = await ready()
+  await drain(env)
+  await c.accept(r, (await c.inbox(r))[0])
+  const outcome = await Promise.allSettled([
+    c.status(order, r, 'PICKED_UP'),
+    c.status(order, customer, 'CANCELLED')
+  ])
+  assert.equal(outcome.filter((p) => p.status === 'fulfilled').length, 1)
+  const final = await c.get(order, customer)
+  assert(['CANCELLED', 'PICKED_UP'].includes(final.status))
+  assert.equal((await c.inbox(r)).length, 0)
 })

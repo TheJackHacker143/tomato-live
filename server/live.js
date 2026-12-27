@@ -1,52 +1,69 @@
-import { Server } from 'socket.io'
-import { verifyToken } from './auth.js'
-import { subscribe } from './tracking.js'
-
-// For judges and other HTTP clients. Validate ownership before opening SSE.
-export async function streamOrder(db, req, res) {
-  function send(event, data) {
-    res.write('event: ' + event + '\ndata: ' + JSON.stringify(data) + '\n\n')
-  }
-  res.set({
-    'Content-Type': 'text/event-stream',
-    'Cache-Control': 'no-cache, no-transform',
-    'X-Accel-Buffering': 'no'
-  })
-  const stop = await subscribe(db, req.user, req.params.id, send, () => res.end())
-  if (res.destroyed || res.writableEnded) return stop()
-  const heartbeat = setInterval(() => res.write(': ping\n\n'), 15000)
-  res.on('close', () => {
-    clearInterval(heartbeat)
-    stop()
-  })
-}
-
-// For React. One connection follows one authorized order.
-export function attachSockets(server, db) {
-  const io = new Server(server)
-  io.use((socket, next) => {
-    try {
-      socket.user = verifyToken(socket.handshake.auth.token)
-      next()
-    } catch {
-      next(new Error('Invalid token'))
-    }
-  })
-  io.on('connection', async (socket) => {
-    try {
-      const orderId = socket.handshake.auth.orderId
-      const send = (type, data) => socket.emit(type, data)
-      const finish = () => {
-        socket.emit('complete')
-        socket.disconnect()
+import { sql, delay } from './validation.js'
+import { readOrder } from './orders.js'
+import { snapshot } from './tracking.js'
+export function stream(db, initial, user, signal, expiresAt) {
+  const enc = new TextEncoder()
+  let stopped = false,
+    current = initial,
+    version = 0,
+    last = '',
+    lastWrite = 0
+  const body = new ReadableStream({
+    async pull(controller) {
+      while (!stopped && !signal.aborted && Date.now() < expiresAt) {
+        if (version) {
+          await delay(850)
+          if (stopped || signal.aborted) break
+          current = await readOrder(db, initial.id, user)
+        }
+        const data = snapshot(current)
+        const stamp = [
+          data.version,
+          current.seq,
+          Boolean(data.location),
+          current.partner_status
+        ].join('-')
+        let chunk = ''
+        if (version && data.version > version + 1) {
+          const changes = await sql(
+            db,
+            `SELECT * FROM history WHERE order_id=? AND version>?
+            AND version<? ORDER BY version`,
+            initial.id,
+            version,
+            data.version
+          ).all()
+          for (const event of changes.results) {
+            chunk +=
+              'event: status\ndata: ' +
+              JSON.stringify({ ...event, paid: Boolean(event.paid) }) +
+              '\n\n'
+          }
+        }
+        if (stamp !== last) {
+          chunk += 'id: ' + stamp + '\nevent: tracking\ndata: ' + JSON.stringify(data) + '\n\n'
+          version = data.version
+          last = stamp
+        } else if (Date.now() - lastWrite > 12000) chunk = ': heartbeat\n\n'
+        if (stopped) return
+        if (chunk) {
+          controller.enqueue(enc.encode(chunk))
+          lastWrite = Date.now()
+          if (['DELIVERED', 'CANCELLED'].includes(data.status)) controller.close()
+          return
+        }
       }
-      const stop = await subscribe(db, socket.user, orderId, send, finish)
-      if (!socket.connected) return stop()
-      socket.once('disconnect', stop)
-    } catch {
-      socket.emit('tracking_error', 'Cannot track this order')
-      socket.disconnect()
+      if (!stopped) controller.close()
+    },
+    cancel() {
+      stopped = true
     }
   })
-  return io
+  return new Response(body, {
+    headers: {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      'X-Accel-Buffering': 'no'
+    }
+  })
 }

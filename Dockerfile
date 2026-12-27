@@ -1,17 +1,15 @@
-FROM node:24-bookworm-slim AS builder
+FROM node:24-bookworm-slim AS build
 WORKDIR /app
-COPY package.json package-lock.json ./
-RUN npm ci --include=dev
+COPY package*.json ./
+RUN npm ci --no-audit --no-fund
 COPY client ./client
 RUN npm run build && npm prune --omit=dev
-
 FROM node:24-bookworm-slim
 WORKDIR /app
-ENV NODE_ENV=production
-COPY package.json package-lock.json ./
-COPY --from=builder /app/node_modules ./node_modules
-COPY --from=builder /app/client/dist ./client/dist
-COPY server ./server
+COPY --from=build /app/node_modules node_modules
+COPY --from=build /app/client/dist client/dist
+COPY package.json ./
+COPY server server
 USER node
 EXPOSE 3000
 CMD ["node", "server/index.js"]

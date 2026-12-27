@@ -1,4 +1,6 @@
-export const examples = {
+// Small supervised multinomial Naive Bayes model. Only intent comes from the text.
+// Order facts and the words describing them come exclusively from tool outputs.
+const examples = {
   location: [
     'where is my order',
     'where is the rider',
@@ -21,14 +23,18 @@ export const examples = {
     'itna late kyun hai'
   ]
 }
-export const messages = {
-  CLOSED: 'This order is closed.',
-  PAYMENT_PENDING: 'Payment has not been confirmed.',
-  RESTAURANT_CONFIRMATION: 'The restaurant has not yet accepted the paid order.',
-  PREPARATION: 'The restaurant has not marked it ready after 20 minutes.',
-  LOCATION_STALE: 'The last rider ping is at least a minute old.',
-  WAITING_FOR_RIDER: 'The order has been ready for at least 30 seconds with no rider assigned.',
-  PICKUP_PENDING: 'Pickup is still pending at least 10 minutes after assignment.',
-  LONG_TRANSIT: 'It has been in transit for at least 30 minutes. The cause is unknown.',
-  NO_CONFIRMED_DELAY: 'There is no confirmed delay in the order data.'
+const terms = (s) => s.toLowerCase().match(/[a-z]+/g) || []
+const training = Object.entries(examples).map(([name, rows]) => [name, terms(rows.join(' '))])
+const vocab = new Set(training.flatMap(([, words]) => words))
+export function intent(question) {
+  const tokens = terms(question).filter((t) => vocab.has(t))
+  const scores = training.map(([name, words]) => [
+    name,
+    tokens.reduce(
+      (score, t) =>
+        score + Math.log((1 + words.filter((w) => w === t).length) / (words.length + vocab.size)),
+      0
+    )
+  ])
+  return scores.sort((a, b) => b[1] - a[1])[0][0]
 }

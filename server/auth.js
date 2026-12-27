@@ -1,59 +1,51 @@
-import { createSecretKey } from 'node:crypto'
-import jwt from 'jsonwebtoken'
-import { check, ApiError } from './validation.js'
-
-// Reuse the parsed key for this process. Every request still verifies its own JWT.
-let key
-function signingKey() {
-  if (!key) key = createSecretKey(Buffer.from(process.env.JWT_SECRET, 'utf8'))
-  return key
+import { check } from './validation.js'
+const encode = (value) => new TextEncoder().encode(value)
+function base64url(bytes) {
+  return btoa(String.fromCharCode(...bytes))
+    .replaceAll('+', '-')
+    .replaceAll('/', '_')
+    .replace(/=+$/, '')
 }
-
-export function issueToken(userId, role) {
-  return jwt.sign({ role }, signingKey(), {
-    algorithm: 'HS256',
-    subject: userId,
-    issuer: 'tomato',
-    expiresIn: '24h'
-  })
+function decode64(s) {
+  return Uint8Array.from(atob(s.replaceAll('-', '+').replaceAll('_', '/')), (c) => c.charCodeAt(0))
 }
-
-export function verifyToken(token) {
-  try {
-    return jwt.verify(token, signingKey(), {
-      algorithms: ['HS256'],
-      issuer: 'tomato'
-    })
-  } catch {
-    throw new ApiError(401, 'UNAUTHORIZED', 'Send a valid Bearer token')
-  }
+const pack = (data) => base64url(encode(JSON.stringify(data)))
+const jwtHeader = pack({ alg: 'HS256', typ: 'JWT' })
+export async function key(secret) {
+  return crypto.subtle.importKey('raw', encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, [
+    'sign',
+    'verify'
+  ])
 }
-
-// Express middleware. The token decides identity, never the request body.
-export function loginRequired(req, res, next) {
-  const header = req.get('Authorization') || ''
-  const token = header.match(/^Bearer (\S+)$/i)?.[1]
-  req.user = verifyToken(token)
-  next()
-}
-
-export function allow(user, ...roles) {
-  check(roles.includes(user.role), 403, 'FORBIDDEN', 'This role cannot do that')
-}
-
-export function ownRider(req, res, next) {
-  allow(req.user, 'rider')
-  check(req.user.sub === req.params.id, 403, 'FORBIDDEN', 'Use your own rider ID')
-  next()
-}
-
-// Fixed one-minute buckets. MongoDB removes old counters automatically.
-export async function rateLimit(db, key, maximum) {
-  const minute = Math.floor(Date.now() / 60000)
-  const counter = await db.limits.findOneAndUpdate(
-    { _id: key + ':' + minute },
-    { $inc: { count: 1 }, $setOnInsert: { deleteAt: new Date(Date.now() + 120000) } },
-    { upsert: true, returnDocument: 'after' }
+export async function issue(secret, id, role) {
+  const iat = Math.floor(Date.now() / 1000)
+  const data = jwtHeader + '.' + pack({ sub: id, role, iss: 'tomato', iat, exp: iat + 86400 })
+  return (
+    data +
+    '.' +
+    base64url(new Uint8Array(await crypto.subtle.sign('HMAC', await key(secret), encode(data))))
   )
-  check(counter.count <= maximum, 429, 'RATE_LIMITED', 'Try again next minute')
+}
+export async function authenticate(req, secret) {
+  const token = req.headers.get('authorization')?.match(/^Bearer ([\w.-]{1,2048})$/i)?.[1]
+  try {
+    const [h, p, s, ...extra] = token.split('.')
+    if (
+      !extra.length &&
+      h === jwtHeader &&
+      base64url(decode64(s)) === s &&
+      (await crypto.subtle.verify('HMAC', await key(secret), decode64(s), encode(h + '.' + p)))
+    ) {
+      const claims = JSON.parse(new TextDecoder().decode(decode64(p)))
+      if (claims.iss === 'tomato' && claims.exp > Date.now() / 1000 && claims.sub) return claims
+    }
+  } catch {}
+  check(false, 401, 'UNAUTHORIZED', 'A valid Bearer token is required')
+}
+export function role(user, ...allowed) {
+  check(allowed.includes(user.role), 403, 'FORBIDDEN', 'Role cannot perform this action')
+}
+export function self(user, id) {
+  role(user, 'rider')
+  check(user.sub === id, 403, 'FORBIDDEN', 'Use your own rider ID')
 }

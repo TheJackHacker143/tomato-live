@@ -1,116 +1,179 @@
-import express from 'express'
-import swagger from 'swagger-ui-express'
+import {
+  check,
+  identifier,
+  json,
+  Problem,
+  rawBody,
+  parse,
+  delay,
+  limit,
+  sql
+} from './validation.js'
+import { authenticate, role, self } from './auth.js'
+import { ping, seed } from './actors.js'
+import { createOrder, payment, readOrder, transition, visible } from './orders.js'
+import { accept, drain, inbox } from './dispatch.js'
+import { snapshot } from './tracking.js'
+import { ask, ops } from './support.js'
+import { timeline, riderRoute } from './routes.js'
+import { dispatchMetrics } from './ops.js'
+import { verifyPayment, signDemo } from './payments.js'
+import { stream } from './live.js'
 import { openapi } from './openapi.js'
-import { check, validate, handleError } from './validation.js'
-import { loginRequired, ownRider, allow, rateLimit } from './auth.js'
-import { createActors, updateLocation } from './actors.js'
-import { publicOrder, readOrder, placeOrder, changeStatus } from './orders.js'
-import { processPayment, payDemoOrder } from './payments.js'
-import { acceptOffer, inbox } from './dispatch.js'
-import { snapshot, riderRoute } from './tracking.js'
-import { streamOrder } from './live.js'
-import { ask } from './support.js'
-import { audit, delays } from './ops.js'
 
-export function createApp(db) {
-  const app = express()
-  const evaluation = process.env.ENABLE_EVAL === 'true'
-  app.disable('x-powered-by')
-  app.get(['/openapi.json', '/docs/openapi.json'], (req, res) => res.json(openapi))
-  app.use('/docs', swagger.serve, swagger.setup(openapi))
-  app.get('/health', async (req, res) => {
-    res.set('Cache-Control', 'no-store')
-    await db.client.db().command({ ping: 1 })
-    const storage = process.env.MONGODB_URI ? 'external' : 'local'
-    res.json({ status: 'ok', evaluation, storage })
-  })
-
-  // Signature ko original bytes chahiye. Isliye webhook express.json() se pehle hai.
-  const raw = express.raw({ type: () => true, limit: '32kb', inflate: false })
-  app.post('/api/payments/webhook', raw, async (req, res) => {
-    res.json(await processPayment(db, req.body, req.get('X-Signature')))
-  })
-
-  app.use('/api', express.json({ limit: '32kb' }), (req, res, next) => {
-    res.set('Cache-Control', 'no-store')
-    req.body ??= {}
-    validate(!Array.isArray(req.body) && typeof req.body === 'object', 'Expected a JSON object')
-    next()
-  })
-
-  async function evalOnly(req, res, next) {
-    check(evaluation, 404, 'DISABLED', 'Evaluation is disabled')
-    await rateLimit(db, 'seed:' + req.ip, 120)
-    next()
-  }
-  app.post('/api/eval/actors', evalOnly, async (req, res) => {
-    res.json(await createActors(db, req.body))
-  })
-  app.post('/api/demo', evalOnly, async (req, res) => {
-    const input = {
-      riders: 1,
-      restaurants: 1,
-      customers: 1,
-      rider_capacity: 2,
-      near: { lat: 20.2961, lng: 85.8245 }
-    }
-    res.json(await createActors(db, input, true))
-  })
-
-  // All routes below this line require a valid JWT.
-  app.use('/api', loginRequired)
-  app.post('/api/demo/pay', async (req, res) => {
-    check(evaluation, 404, 'DISABLED', 'Evaluation is disabled')
-    res.json(await payDemoOrder(db, req.user, req.body.order_id))
-  })
-  app.post('/api/orders', async (req, res) => {
-    const result = await placeOrder(db, req.user, req.get('Idempotency-Key'), req.body)
-    res.status(result.status).json(result.order)
-  })
-  app.post('/api/orders/:id/status', async (req, res) => {
-    res.json(await changeStatus(db, req.user, req.params.id, req.body.status))
-  })
-  app.get('/api/orders/:id', async (req, res) => {
-    const order = await readOrder(db, req.params.id, req.user)
-    res.json({ ...publicOrder(order), tracking: await snapshot(db, order) })
-  })
-  app.get('/api/orders/:id/timeline', async (req, res) => {
-    const order = await readOrder(db, req.params.id, req.user)
-    const events = order.history.map((entry, index) => ({ ...entry, version: index + 1 }))
-    res.json({ order_id: order._id, events })
-  })
-  app.get('/api/orders/:id/track', (req, res) => streamOrder(db, req, res))
-
-  app.post('/api/riders/:id/location', ownRider, async (req, res) => {
-    res.json(await updateLocation(db, req.params.id, req.body))
-  })
-  app.get('/api/riders/:id/offers', ownRider, async (req, res) => {
-    res.json(await inbox(db, req.params.id))
-  })
-  app.get('/api/riders/:id/route', ownRider, async (req, res) => {
-    res.json(await riderRoute(db, req.params.id))
-  })
-  app.post('/api/riders/:id/offers/:offerId/accept', ownRider, async (req, res) => {
-    res.json(await acceptOffer(db, req.params.id, req.params.offerId))
-  })
-
-  app.post('/api/support/ask', async (req, res) => {
-    await rateLimit(db, 'support:' + req.user.sub, 30)
-    res.json(await ask(db, req.user, req.body))
-  })
-  app.get('/api/ops/delays', async (req, res) => {
-    allow(req.user, 'admin')
-    res.json(await delays(db))
-  })
-  app.get('/api/ops/dispatch', async (req, res) => {
-    allow(req.user, 'admin')
-    res.json(await audit(db))
-  })
-
-  app.use(express.static('client/dist'))
-  app.use((req, res) =>
-    res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Unknown path' } })
+// On the edge use post-response execution. Node uses a separate tick loop.
+function wake(env, ctx, ms = 1) {
+  if (!ctx?.waitUntil) return
+  ctx.waitUntil(
+    delay(ms)
+      .then(() => drain(env))
+      .catch((e) => console.error('Queue retry needed', e.message))
   )
-  app.use(handleError)
-  return app
+}
+function method(req, verb) {
+  check(req.method === verb, 405, 'WRONG_METHOD', 'Use ' + verb)
+}
+async function route(req, env, ctx) {
+  const path = new URL(req.url).pathname.replace(/\/+$/, '') || '/'
+  const db = env.DB
+  if (req.method === 'POST')
+    check(
+      !req.headers.get('content-encoding') || req.headers.get('content-encoding') === 'identity',
+      415,
+      'UNSUPPORTED_MEDIA',
+      'Expected plain JSON'
+    )
+  if (path === '/openapi.json' || path === '/docs/openapi.json') {
+    method(req, 'GET')
+    return json(openapi)
+  }
+  check(
+    db && env.JWT_SECRET?.length >= 32 && env.WEBHOOK_SECRET?.length >= 12,
+    503,
+    'CONFIG',
+    'Missing server configuration'
+  )
+  if (path === '/health') {
+    method(req, 'GET')
+    await sql(db, 'SELECT order_id FROM jobs LIMIT 1').first()
+    wake(env, ctx)
+    return json({
+      status: 'ok',
+      evaluation: env.ENABLE_EVAL === 'true',
+      storage: db.kind || 'd1',
+      transport: 'sse'
+    })
+  }
+  if (path === '/api/eval/actors' || path === '/api/demo') {
+    method(req, 'POST')
+    check(env.ENABLE_EVAL === 'true', 404, 'NOT_FOUND', 'Route not enabled')
+    const demo = path === '/api/demo'
+    await limit(db, 'seed:' + (req.headers.get('cf-connecting-ip') || 'local'), 120)
+    const b = demo
+      ? { riders: 1, restaurants: 1, customers: 1, near: { lat: 20.2961, lng: 85.8245 } }
+      : parse(await rawBody(req))
+    return json(await seed(env, b, demo))
+  }
+  if (path === '/api/payments/webhook') {
+    method(req, 'POST')
+    const raw = await rawBody(req)
+    await verifyPayment(req, env.WEBHOOK_SECRET, raw)
+    return json(await payment(db, parse(raw)))
+  }
+  check(path.startsWith('/api/'), 404, 'NOT_FOUND', 'Route not found')
+  const user = await authenticate(req, env.JWT_SECRET)
+  const body = async () => parse(await rawBody(req))
+  // Isolated one-click demo only. The evaluator's orders cannot use this mock provider.
+  if (path === '/api/demo/pay' && env.ENABLE_EVAL === 'true') {
+    method(req, 'POST')
+    role(user, 'customer')
+    const actor = await sql(db, 'SELECT realm FROM actors WHERE id=?', user.sub).first()
+    check(actor && actor.realm !== 'eval', 403, 'FORBIDDEN', 'Demo actors only')
+    const order = await readOrder(db, identifier((await body()).order_id), user)
+    const mock = await signDemo(req.url, env.WEBHOOK_SECRET, order)
+    return route(mock, env, ctx)
+  }
+  if (path === '/api/orders') {
+    method(req, 'POST')
+    const result = await createOrder(db, user, req.headers.get('idempotency-key'), await body())
+    return json(result.data, result.status)
+  }
+  const orderPath = path.match(/^\/api\/orders\/([^/]+)(?:\/(status|track|timeline))?$/)
+  if (orderPath) {
+    const id = identifier(orderPath[1])
+    if (orderPath[2] === 'status') {
+      method(req, 'POST')
+      const data = await transition(db, user, id, await body())
+      if (['READY', 'CANCELLED', 'DELIVERED'].includes(data.status)) wake(env, ctx)
+      return json(data)
+    }
+    method(req, 'GET')
+    if (orderPath[2] === 'track') role(user, 'customer', 'admin')
+    const order = await readOrder(db, id, user)
+    if (orderPath[2] === 'timeline') return json(await timeline(db, id))
+    if (order.status === 'READY' && !order.rider_id) wake(env, ctx)
+    if (orderPath[2] === 'track') return stream(db, order, user, req.signal, user.exp * 1000)
+    return json({ ...visible(order), tracking: snapshot(order) })
+  }
+  const riderPath = path.match(
+    /^\/api\/riders\/([^/]+)\/(location|offers|route)(?:\/([^/]+)\/accept)?$/
+  )
+  if (riderPath) {
+    const id = identifier(riderPath[1])
+    self(user, id)
+    if (riderPath[2] === 'route' && !riderPath[3]) {
+      method(req, 'GET')
+      return json(await riderRoute(db, id))
+    }
+    if (riderPath[2] === 'location' && !riderPath[3]) {
+      method(req, 'POST')
+      const data = await ping(db, id, await body())
+      wake(env, ctx)
+      return json(data)
+    }
+    if (riderPath[2] === 'offers' && riderPath[3]) {
+      method(req, 'POST')
+      return json(await accept(db, id, identifier(riderPath[3])))
+    }
+    if (riderPath[2] === 'offers') {
+      method(req, 'GET')
+      const { offers, expiresAt } = await inbox(db, id)
+      wake(env, ctx)
+      const left = expiresAt - Date.now()
+      if (left > 0 && left < 27000) wake(env, ctx, left + 10)
+      return json({ offers })
+    }
+  }
+  if (path === '/api/support/ask') {
+    method(req, 'POST')
+    role(user, 'customer', 'admin')
+    await limit(db, 'support:' + user.sub, 30)
+    return json(await ask(db, user, await body()))
+  }
+  if (path === '/api/ops/dispatch') {
+    method(req, 'GET')
+    role(user, 'admin')
+    return json(await dispatchMetrics(db))
+  }
+  if (path === '/api/ops/delays') {
+    method(req, 'GET')
+    role(user, 'admin')
+    return json(await ops(db))
+  }
+  check(false, 404, 'NOT_FOUND', 'Route not found')
+}
+export default {
+  async fetch(req, env, ctx) {
+    try {
+      return await route(req, env, ctx)
+    } catch (e) {
+      if (e instanceof Problem)
+        return json({ error: { code: e.code, message: e.message } }, e.status)
+      console.error(e.name, e.code || 'API_ERROR')
+      return json({ error: { code: 'INTERNAL', message: 'Unexpected server error' } }, 500)
+    }
+  },
+  async scheduled(_timer, env, ctx) {
+    ctx.waitUntil(drain(env))
+  }
 }
