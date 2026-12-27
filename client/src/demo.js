@@ -1,4 +1,3 @@
-import { io } from 'socket.io-client'
 import { createApi } from './api.js'
 
 // The demo sends simulated GPS pings. All assignments and ETAs come from the API.
@@ -65,15 +64,14 @@ export async function runDemo(update, log, base = '') {
   update({ stage: 1, support: { customer, orderId: b.id } })
 
   let delivered = false
-  const socket = io(base || undefined, { auth: { token: customer.token, orderId: b.id } })
-  socket.on('tracking', (data) => {
+  const stream = new AbortController()
+  const follow = trackOrder(base, b.id, customer.token, stream.signal, (data) => {
     log({ method: 'LIVE', path: 'orders/:id/track', code: data.status, data })
     const change = { connected: true, eta: data.eta_seconds, latest: data }
     if (data.location) change.step = Math.max(0, stepFor(data.location))
     if (data.status === 'DELIVERED') delivered = true
     update(change)
-  })
-  socket.on('disconnect', () => update({ connected: false }))
+  }).catch(() => update({ connected: false }))
 
   try {
     for (const order of [a, b]) {
@@ -124,6 +122,45 @@ export async function runDemo(update, log, base = '') {
     if (!delivered) throw Error('Delivery recorded. The live connection was interrupted.')
     update({ stage: 5, connected: false })
   } finally {
-    socket.disconnect()
+    stream.abort()
+    await follow
+  }
+}
+
+// Browser EventSource cannot send our JWT. Fetch lets us authorize and parse SSE frames.
+async function trackOrder(base, id, token, signal, onUpdate) {
+  while (!signal.aborted) {
+    try {
+      const response = await fetch(base + '/api/orders/' + id + '/track', {
+        headers: { Authorization: 'Bearer ' + token },
+        signal
+      })
+      if (!response.ok) throw Error('Tracking unavailable')
+      const reader = response.body.pipeThrough(new TextDecoderStream()).getReader()
+      let buffer = ''
+      while (!signal.aborted) {
+        const { value, done } = await reader.read()
+        if (done) break
+        const frames = (buffer + value).split('\n\n')
+        buffer = frames.pop()
+        for (const frame of frames) {
+          if (!frame.includes('event: tracking')) continue
+          const data = JSON.parse(
+            frame
+              .split('\n')
+              .find((line) => line.startsWith('data: '))
+              .slice(6)
+          )
+          onUpdate(data)
+          if (['DELIVERED', 'CANCELLED'].includes(data.status)) {
+            await reader.cancel()
+            return
+          }
+        }
+      }
+    } catch (e) {
+      if (signal.aborted) return
+    }
+    await sleep(600)
   }
 }

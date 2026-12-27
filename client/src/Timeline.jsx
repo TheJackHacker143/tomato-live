@@ -42,7 +42,7 @@ export default function Timeline({ stage, running, connected, error }) {
       <div className="row">
         <div className="place">
           <span className={'lamp ' + (connected ? 'ok' : '')}></span>
-          {connected ? 'Socket.IO live' : complete ? 'Stream closed' : 'Tracking idle'}
+          {connected ? 'SSE live' : complete ? 'Stream closed' : 'Tracking idle'}
         </div>
         <span>{stage} of 5 checks</span>
       </div>
